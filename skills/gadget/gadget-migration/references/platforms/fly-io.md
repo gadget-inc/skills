@@ -35,7 +35,7 @@ It reads every `fly.toml` and `fly.<name>.toml` at the root. Validate each confi
 | `fly-io/web-shutdown` | A Redis connection the web server opens and never closes on `SIGTERM`, with `kill_timeout` over 30 seconds | |
 | `fly-io/ioredis-family` | ioredis before 5.8.2 without `family` in its options, which can't resolve Fly.io's IPv6-only private addresses. A warning, because a Redis URL that ends with `?family=6` also fixes it and the script can't see the URL | `fly ssh console -C "node -p 'new URL(process.env.REDIS_URL).search'"` prints `?family=6` when the URL sets it |
 | The role the app connects as | `fly-user` owns the tables, so row-level security does nothing for it | `fly ssh console -C "node -p 'new URL(process.env.DATABASE_URL).username'"` prints the user without the password. Then run `scripts/db-check.sql` as that user through `fly mpg proxy <cluster-id>` |
-| Postgres version | A cluster not created on 17, which can't upgrade in place | `psql "$DIRECT_DATABASE_URL" -c "show server_version"` |
+| Postgres version | A cluster created on a major version other than 17, which can't be upgraded in place | `psql "$DIRECT_DATABASE_URL" -c "show server_version"` |
 | Redis eviction | Upstash with eviction on deletes queued jobs | `fly redis status my-app-queue` should show `Eviction` as `Disabled` |
 | Static egress addresses | No fixed outbound address, or fewer pairs than Machines over 64 per region | `fly ips list --app my-app` lists the egress pairs and prints a warning when a region needs more |
 | Certificate before DNS | A domain moved from Gadget has no certificate until Fly.io can verify it | `fly certs check app.example.com` shows the certificate as issued before you change DNS |
