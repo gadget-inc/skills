@@ -53,7 +53,6 @@ describe("Hookdeck checks", () => {
       "hookdeck/no-hookdeck-signature app/routes/webhooks.orders.updated.tsx:7",
       "hookdeck/processed-webhook db/processed_webhook.sql:1",
       "hookdeck/retry-5xx-only scripts/setup-hookdeck.sh:9",
-      "hookdeck/source-webhook-secret scripts/setup-hookdeck.sh:5",
       "hookdeck/toml-uri shopify.app.toml:10",
       "hookdeck/toml-uri shopify.app.toml:14",
       "hookdeck/transform-rule scripts/rules.json:4",

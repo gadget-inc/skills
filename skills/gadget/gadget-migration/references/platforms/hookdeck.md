@@ -14,7 +14,6 @@ node path/to/skills/gadget-migration/scripts/preflight.ts path/to/new-app --plat
 
 | Check | What it catches |
 |---|---|
-| `hookdeck/source-webhook-secret` | `--source-webhook-secret` in a setup script. For a Shopify source it checks a header Shopify never sends. |
 | `hookdeck/destination-path` | A `--destination-url` with a path while the URIs in `shopify.app.toml` carry one too, which Hookdeck doubles. One route for every topic, with the bare source URL as every URI and the path only in the destination, passes. |
 | `hookdeck/dedupe-window-seconds` | A deduplicate window of 3600 or less, which Hookdeck reads as milliseconds. |
 | `hookdeck/retry-5xx-only` | A retry rule limited to `5xx`, so a `404` from a wrong path never retries. |
@@ -41,7 +40,7 @@ What the script can't see:
 
 | You see | Cause | Fix |
 |---|---|---|
-| Requests rejected with `VERIFICATION_FAILED`, and Shopify reports failed deliveries | The source has the wrong secret, such as the development app's, or was made with `--source-webhook-secret` | The source setup in [shopify-webhooks.md](../shopify-webhooks.md) |
+| Requests rejected with `VERIFICATION_FAILED`, and Shopify reports failed deliveries | The source has the wrong secret, such as the development app's | The source setup in [shopify-webhooks.md](../shopify-webhooks.md) |
 | `404` for `/webhooks/orders/updated/webhooks/orders/updated` | The destination URL has the path too | Origin only in the destination URL (`hookdeck/destination-path`) |
 | Your route answers `401` to every delivery, and `x-hookdeck-signature` is missing | The destination's auth isn't Hookdeck Signature, the only one that sends the header, or the project uses a custom header prefix | Set the destination's auth to Hookdeck Signature and keep the `x-hookdeck` prefix |
 | Your route answers `401` to every delivery, and the header is there | `HOOKDECK_WEBHOOK_SECRET` is another project's, such as development's | Use the signing secret of the project this destination is in |

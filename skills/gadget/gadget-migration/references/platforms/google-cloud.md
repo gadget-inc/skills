@@ -22,7 +22,7 @@ It reads `gcloud` commands in shell scripts, CI workflows, and `cloudbuild.yaml`
 | `google-cloud/timeout-deadline` | A dispatch deadline shorter than the worker's `--timeout` (two copies run), or longer (504 and retry). Only a warning when the deadline is already Cloud Tasks' 30-minute maximum, and a check by hand when the deadline isn't a number or a constant in the same file | `gcloud run services describe my-app-worker --region=us-central1 --format="value(spec.template.spec.timeoutSeconds)"` |
 | `google-cloud/iam-roles` | A role the code or commands need that the repo's IAM script or Terraform never grants, or, with no IAM setup in the repo, the list of roles to check | `gcloud projects get-iam-policy my-app-production --flatten=bindings --filter="bindings.members:serviceAccount:my-app-web@my-app-production.iam.gserviceaccount.com" --format="value(bindings.role)"` |
 | `google-cloud/migrate-before-deploy` | A migration job that never runs, runs without `--wait`, or runs in a script without `set -e` | |
-| `google-cloud/migrate-on-start` | A start script that runs `prisma db push` or `migrate deploy`, as in Shopify's Cloud Run guide | |
+| `google-cloud/migrate-on-start` | A start script that runs `prisma db push`, as in Shopify's Cloud Run guide, or `migrate deploy` | |
 | `google-cloud/prisma-generate` | A `CMD` (or its start script) that doesn't run `prisma generate`, with none in the Dockerfile either | |
 | `google-cloud/secret-latest` | A secret read as `latest` | |
 | `google-cloud/task-route-public` | A `tasks.*`, `schedules.*`, or `pubsub.*` route with no `K_SERVICE` check, which the public service also serves | |

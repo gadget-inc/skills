@@ -374,7 +374,7 @@ function timeoutFindings(repo: Repo, commands: Gcloud[], findings: Finding[]) {
 function startFindings(repo: Repo, commands: Gcloud[], findings: Finding[]) {
   const dockerfile = repo.read("Dockerfile");
   if (!dockerfile) return;
-  // a start script that runs migrations, such as Shopify's Cloud Run guide's start.sh
+  // a start script that runs migrations, such as Shopify's Cloud Run guide's start.sh, which runs prisma db push
   const steps = parseDockerfile(dockerfile);
   const start = steps.filter((s) => s.instruction === "CMD" || s.instruction === "ENTRYPOINT").map((s) => dockerCommand(s.args)).join(" ");
   for (const script of start.match(/[\w./-]+\.sh\b/g) ?? []) {

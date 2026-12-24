@@ -1,4 +1,4 @@
-// Blob Storage uploads and file links from azure.md against Azurite 3.37.0, Microsoft's local Blob
+// Blob Storage uploads and file links from azure.md against Azurite 3.38.0 or later, Microsoft's local Blob
 // Storage. Backs azure/blob-type-header and azure/blob-cors-header. Azurite signs with its published
 // development account key, so the user delegation SAS of the guide's files.server.ts isn't what runs
 // here; a service SAS with the same permissions and lifetime stands in. Needs Docker.
@@ -44,8 +44,7 @@ let dir: string;
 before(async () => {
   if (skip) return;
   removeContainer(NAME);
-  // --skipApiVersionCheck: Azurite 3.37.0 rejects @azure/storage-blob 12.34.0's API version without it
-  docker("run", "-d", "--name", NAME, "-p", `127.0.0.1:${PORT}:10000`, AZURITE_IMAGE, "azurite-blob", "--blobHost", "0.0.0.0", "--skipApiVersionCheck", "--loose");
+  docker("run", "-d", "--name", NAME, "-p", `127.0.0.1:${PORT}:10000`, AZURITE_IMAGE, "azurite-blob", "--blobHost", "0.0.0.0", "--loose");
   for (let i = 0; ; i++) {
     try {
       await container.createIfNotExists();

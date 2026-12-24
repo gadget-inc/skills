@@ -31,7 +31,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     {
       // drops a second delivery of the same webhook for 24 hours
       deduplication: { id: webhookId, ttl: 24 * 60 * 60 * 1000 },
-      // 10 attempts starting 2 seconds apart, like Gadget's webhook retries
+      // 10 attempts starting 2 seconds apart and doubling, like Gadget's webhook retries
       attempts: 10,
       backoff: { type: "exponential", delay: 2000 },
     }
@@ -52,7 +52,7 @@ Hookdeck is a hosted webhook gateway that keeps HTTPS delivery. Shopify delivers
 
 Set it up like this:
 
-- **Source:** type `SHOPIFY`, with the app's client secret. With the CLI, pass it as `--source-config "{\"auth\":{\"webhook_secret_key\":\"$SHOPIFY_API_SECRET\"}}"`. Don't use `--source-webhook-secret`: for every source type except Stripe it sets up a hex check on an `x-webhook-signature` header, which Shopify never sends, and Hookdeck's Shopify source schema only accepts `webhook_secret_key`. A delivery whose signature doesn't match gets a 401 and is recorded as `VERIFICATION_FAILED`. With the wrong secret, such as the development app's, Shopify retries each webhook for 4 hours and removes a subscription whose deliveries keep failing.
+- **Source:** type `SHOPIFY`, with the app's client secret. With the CLI, pass it as `--source-config "{\"auth\":{\"webhook_secret_key\":\"$SHOPIFY_API_SECRET\"}}"`. Hookdeck's Shopify source schema only accepts `webhook_secret_key`. A delivery whose signature doesn't match gets a 401 and is recorded as `VERIFICATION_FAILED`. With the wrong secret, such as the development app's, Shopify retries each webhook for 4 hours, and after 8 failed attempts stops delivering it.
 - **`uri` and destination:** Hookdeck forwards the path after the source URL. Put the route's path in the TOML `uri`, such as `https://hkdk.events/<source-id>/webhooks/orders/updated`, and only the app's origin in the destination URL. A destination URL that also has the path receives `/webhooks/orders/updated/webhooks/orders/updated` and gets a 404.
 - **Retry rule:** add one. Exponential from 60,000 ms with 10 retries doubles the wait each time, so the retries cover at least 8.5 hours. Retry every response outside the 200 range, not only 5xx, so a 404 from a wrong path recovers once you fix it.
 - **Deduplication rule:** include the field `headers.x-shopify-webhook-id`, with the maximum window of 1 hour. The window is in milliseconds (`3600000`) in the API and in the CLI's `--rules` JSON. The CLI's `--rule-deduplicate-window` help says seconds but passes the value to the API unchanged, so `3600` there is 3.6 seconds. Keep the `processed_webhook` check below anyway. Shopify can resend after an hour, and Hookdeck retries a delivery whose response it never got.

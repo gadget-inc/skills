@@ -23,18 +23,6 @@ function setupFindings(repo: Repo): Finding[] {
     const text = repo.read(file) ?? "";
     if (!/hookdeck|hkdk|"deduplicate"|x-shopify-shop-domain/i.test(text)) continue;
     const at = (index: number) => lineAt(text, index);
-    for (const m of text.matchAll(/--source-webhook-secret\b/g)) {
-      findings.push({
-        id: "hookdeck/source-webhook-secret",
-        severity: "error",
-        file,
-        line: at(m.index!),
-        message: "--source-webhook-secret sets up a hex check on an x-webhook-signature header for every source type except Stripe. Shopify never sends that header, so a Shopify source configured this way rejects every webhook, or the API refuses the config.",
-        error: "VERIFICATION_FAILED",
-        fix: 'Pass the client secret as --source-config "{\\"auth\\":{\\"webhook_secret_key\\":\\"$SHOPIFY_API_SECRET\\"}}" with --source-type SHOPIFY.',
-        docs: `${GUIDE}#create-the-connection`,
-      });
-    }
     for (const cmd of commands(text)) {
       if (/--rule-filter-(headers|body|path|query)\b/.test(cmd.text) && !/--rule-retry-strategy\b/.test(cmd.text) && /\b(upsert|update)\b/.test(cmd.text)) {
         findings.push({
