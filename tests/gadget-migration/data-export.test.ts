@@ -100,7 +100,7 @@ describe("the export script in data-export.md", () => {
     const dir = project();
     const result = run(dir, ["widget", "2026-11-01T00:00:00Z"], { FAKE_TOTAL: "2" });
     assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(JSON.parse(lines(join(dir, "calls.log"))[0]).filter, { updatedAt: { greaterThan: "2026-11-01T00:00:00Z" } });
+    assert.deepEqual(JSON.parse(lines(join(dir, "calls.log"))[0]).filter, { updatedAt: { greaterThanOrEqual: "2026-11-01T00:00:00Z" } });
     assert.deepEqual(ids(join(dir, "widget.changes.ndjson")), [1, 2]);
     assert.equal(existsSync(join(dir, "widget.ndjson")), false);
   });

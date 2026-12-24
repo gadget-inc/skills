@@ -264,7 +264,7 @@ The order in [cutover.md](../cutover.md) and the guide's [Cut over to the new pl
 - **Step 4, wait for Gadget:** repeat `node scripts/hookdeck.ts pending store-a.myshopify.com` until it prints `[]`, retry or note any `FAILED` events, then wait for Gadget's Queues page.
 - **Steps 5 and 6, move its tokens and reconcile it:** as the guide says, then remove the store's rows Shopify deleted while its webhooks went to Gadget or to neither app, with `deleteMissing` from [shopify-sync.md](../shopify-sync.md#delete-records-shopify-deleted-before-the-switch). A reconciliation never returns a deleted record.
 
-Split scheduled work, the off switch, each store's catch-up export, the id gap, and records that belong to no store as [Moving stores in stages](../cutover.md#moving-stores-in-stages) describes.
+Split scheduled work, the off switch, each store's filtered export, the id gap, and records that belong to no store as [Moving stores in stages](../cutover.md#moving-stores-in-stages) describes.
 
 A store moves back with `delete from moved_store where shop_domain = '...'` and another `filters --apply` only while the new app holds no offline session for it. A merchant who opened the new app after the store moved already retired Gadget's refresh token, so copy the new app's tokens back to the store's `shopifyShop` record first, as in [Moving back](../cutover.md#moving-back). After the token move, every store is in that state.
 

@@ -14,14 +14,14 @@ node --test "tests/**/*.test.ts"
 - `gadget-migration/shopify-tokens.test.ts`: the token refresh and exchange code in `references/shopify-tokens.md`, against a local stand-in for Shopify's token endpoint.
 - `gadget-migration/shopify-token-move.test.ts`: the token move script in `references/shopify-tokens.md`, against stand-ins for the Gadget client, Prisma, and Shopify's token endpoint in `fixtures/fake-token-move`. It covers stores Shopify refuses, reruns, and a run that dies between saving a session and clearing Gadget's refresh token.
 - `gadget-migration/inventory.test.ts`: `scripts/inventory.ts` on the sample app in `gadget-migration/fixtures/sample-app`.
-- `gadget-migration/data-export.test.ts`: the export script in `references/data-export.md`, against the fake client in `fixtures/fake-gadget-client`, including failed requests and restarts.
+- `gadget-migration/data-export.test.ts`: the Internal API export script in `references/data-export.md`, against the fake client in `fixtures/fake-gadget-client`, including failed requests and restarts.
 - `gadget-migration/coverage-*.test.ts`: the BigCommerce verifier in `assets/bigcommerce-signed-payload.ts`, the API key code in `references/external-api-clients.md`, and the Hookdeck signature check in `references/shopify-webhooks.md`.
 
 ## Integration tests
 
 Each folder has its own `package.json`. Run `npm install` once in each.
 
-Postgres and Redis, from `gadget-migration/integration`. `DATABASE_URL` must be a superuser, because the tests create scratch databases and the `app_user` and `storefront_user` roles. Without `REDIS_URL` the BullMQ tests skip, and without `PGBOUNCER_BIN` the connection pooler tests skip. `schema.integration.ts` skips its vector test when pgvector isn't installed.
+Postgres and Redis, from `gadget-migration/integration`. `DATABASE_URL` must be a superuser, because the tests create scratch databases and the `app_user` and `storefront_user` roles. Without `REDIS_URL` the BullMQ tests skip, and without `PGBOUNCER_BIN` the connection pooler tests skip. `schema.integration.ts` skips its vector test when pgvector isn't installed. Its `data-export.md` tests run `psql`, so it has to be on `PATH`.
 
 ```bash
 cd tests/gadget-migration/integration
@@ -75,7 +75,7 @@ The files in `references/platforms/`, `scripts/preflight.ts` with its check modu
 
 | Folder | What it runs | Needs |
 |---|---|---|
-| `platforms-common` | `db-check.sql` as a superuser, a role without a policy, and through PgBouncer; the one-transaction load script; the prepared statement check; Prisma's errors for the template's SQLite migration; the BullMQ worker built with `build:worker` and stopped mid-job | `DATABASE_URL` (superuser), `PGBOUNCER_URL` and `PGBOUNCER_NO_PREPARED_URL` (PgBouncer in transaction mode with `max_prepared_statements` at 100 and at 0, without a database name), `REDIS_URL` (a Redis nothing else uses) |
+| `platforms-common` | `db-check.sql` as a superuser, a role without a policy, and through PgBouncer; the prepared statement check; Prisma's errors for the template's SQLite migration; the BullMQ worker built with `build:worker` and stopped mid-job | `DATABASE_URL` (superuser), `PGBOUNCER_URL` and `PGBOUNCER_NO_PREPARED_URL` (PgBouncer in transaction mode with `max_prepared_statements` at 100 and at 0, without a database name), `REDIS_URL` (a Redis nothing else uses) |
 | `platforms-render` | The Blueprint against Render's JSON schema, BullMQ on Valkey with `allkeys-lru` and `noeviction`, stalled jobs, Prisma Migrate's lock through PgBouncer, the Workflows starter against a stand-in API | `DATABASE_URL`, `PGBOUNCER_URL` (transaction mode, same server), Docker, network access for the schema |
 | `platforms-railway` | The project file against the `railway` package, the Redis append-only switch on `redis:8.2`, ioredis on an IPv6-only network, presigned bucket URLs | Docker |
 | `platforms-fly-io` | Both `fly.toml` files with `fly config validate --strict`, the Dockerfile and `supercronic -test`, web and worker shutdown on Valkey, Prisma's `release_command` | `FLYCTL` (a flyctl binary), `DATABASE_URL`, Docker |

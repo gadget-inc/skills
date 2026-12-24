@@ -200,6 +200,7 @@ The order in [cutover.md](../cutover.md) holds. On Railway, per [Cut over to the
 
 - **Before the day:** the Redis switch above, and `drainingSeconds` on the web and worker. Both take effect on the next deploy, not during the cutover.
 - **Backfill:** add one job per store to your queue so the worker runs it on Railway. `railway run` runs on your computer, which Shopify's allowlist rejects with `403`.
+- **Load records** from a **PostgreSQL dump (.sql)** exported to a ZIP or S3, through `railway connect`, because the database takes no connections from outside Railway ([Load your records](https://docs.gadget.dev/guides/moving-to-another-platform/railway#load-your-records)).
 - **Move scheduled work:** set `SCHEDULED_WORK_MOVED = true`, run `railway config plan`, check it adds only the cron service, and apply.
 - **Before `shopify app deploy`:** the domain shows a green check, the web service passed its health check, and Serverless is off.
 - **Rolling back:** a rollback restores an older image and its variables, within the image retention your plan gives, on Railway's [plans page](https://docs.railway.com/pricing/plans#image-retention-policy). Migrations stay applied ([Moving back](../cutover.md#moving-back)).

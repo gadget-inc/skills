@@ -4,7 +4,7 @@
 
 Each Gadget model becomes a table, and each stored field becomes a column. Gadget's internal column names mean nothing outside Gadget, so name columns after the field's API identifier, in snake_case: `totalPrice` becomes `total_price`. The field types are in each model's `schema.gadget.ts`, and `scripts/inventory.ts` lists them with a suggested table name.
 
-Every model also has `id`, `createdAt`, and `updatedAt`, which its schema file does not list. Keep all three: `updated_at` is what the catch-up export in [data-export.md](data-export.md) compares.
+Every model also has `id`, `createdAt`, and `updatedAt`, which its schema file does not list. Keep all three: `updated_at` is what the final load in [data-export.md](data-export.md#load-the-records) compares.
 
 ## Field types
 
@@ -131,7 +131,7 @@ Tables with their own id sequence start counting at 1. After loading exported re
 select setval(pg_get_serial_sequence('widget', 'id'), coalesce((select max(id) from widget), 0) + 1000000);
 ```
 
-The gap of 1,000,000 is for the records Gadget keeps creating between the export and the switch. They arrive in the catch-up load with Gadget's next ids, and without the gap the new app hands out the same ids to its own records. Make the gap larger than the number of records Gadget could create in that window ([Reset id sequences](https://docs.gadget.dev/guides/moving-to-another-platform#reset-id-sequences)).
+The gap of 1,000,000 is for the records Gadget keeps creating between the export and the switch. They arrive in the final load with Gadget's next ids, and without the gap the new app hands out the same ids to its own records. Make the gap larger than the number of records Gadget could create in that window ([Reset id sequences](https://docs.gadget.dev/guides/moving-to-another-platform#reset-id-sequences)).
 
 Keep the `coalesce` for a model with no exported records: there `max(id)` is null, `setval` with a null value changes nothing, and the sequence stays at 1, so Gadget's first record after the export and the new app's first record both get id 1. Tables for Shopify models use Shopify's ids and have no sequence.
 

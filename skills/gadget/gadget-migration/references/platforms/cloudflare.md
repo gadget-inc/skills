@@ -334,7 +334,7 @@ export async function insertRows(db: D1Database, table: string, columns: string[
 }
 ```
 
-D1's 30-second limit covers a whole batch, so split a large load into several calls.
+Load D1 from a ZIP or S3 export in **JSON Lines (.ndjson)**, because Data export's PostgreSQL destination and dump need Postgres ([Use D1](https://docs.gadget.dev/guides/moving-to-another-platform/cloudflare#use-d1)). JSON Lines writes ids and numbers as strings, so convert them before the insert. D1's 30-second limit covers a whole batch, so split a large load into several calls.
 
 ## Cutover
 

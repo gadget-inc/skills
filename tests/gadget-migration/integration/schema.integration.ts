@@ -1,7 +1,8 @@
-// Runs the SQL, the Prisma schema, and the loader in references/schema-mapping.md and
-// references/data-export.md, and the read query in references/frontend.md, against Postgres. See tests/README.md.
+// Runs the SQL and the Prisma schema in references/schema-mapping.md, the restore, staging, load, and
+// delete scripts in references/data-export.md (through psql), and the read query in references/frontend.md,
+// against Postgres. See tests/README.md.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +10,7 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import type pg from "pg";
 import { scratchDatabase, skipWithoutDatabase as skip } from "./db.ts";
-import { blocks, importBlock, sql } from "./snippets.ts";
+import { blocks, sql } from "./snippets.ts";
 
 const prisma = fileURLToPath(new URL("./node_modules/.bin/prisma", import.meta.url));
 const datasource = 'datasource db {\n  provider = "postgresql"\n  url      = env("DATABASE_URL")\n}\n\n';
@@ -26,12 +27,13 @@ function prismaSql(models: string): string {
 }
 
 let admin: pg.Pool;
+let databaseUrl: URL;
 let foreignKeys: string[];
 let hasPgvector = false;
 
 before(async () => {
   if (skip) return;
-  ({ admin } = await scratchDatabase("gadget_migration_schema_test"));
+  ({ admin, url: databaseUrl } = await scratchDatabase("gadget_migration_schema_test"));
 
   // create the tables from the reference's own Prisma schema, holding the foreign keys back the
   // way a migration has to until the orphans are gone
@@ -41,7 +43,6 @@ before(async () => {
   await admin.query(`
     alter table shopify_order add column customer_id bigint;
     create table shopify_customer (id bigint primary key, shop_id bigint not null);
-    create table widget_import (doc jsonb not null);
   `);
   await admin.query(sql("schema-mapping.md", "db/migrations/widget_unique_sku.sql"));
   await admin.query(sql("schema-mapping.md", "db/migrations/customer_total_order_value.sql"));
@@ -225,88 +226,134 @@ describe("schema-mapping.md", { skip }, () => {
 });
 
 describe("data-export.md", { skip }, () => {
+  // psql runs the scripts, because \copy and :"export_schema" are psql features
+  function psql(args: string[], cwd = scratch) {
+    const result = spawnSync("psql", [databaseUrl.toString(), "-X", "-q", "-v", "ON_ERROR_STOP=1", ...args], { cwd, encoding: "utf8" });
+    if (result.status !== 0) throw new Error(result.stderr || String(result.error));
+    return result.stdout;
+  }
   const record = (id: number, name: string, updatedAt: string, sku: string | null = null) =>
     JSON.stringify({ id: String(id), shop: "1", name, sku, createdAt: "2026-01-01T00:00:00.000Z", updatedAt });
 
-  async function load(lines: string[], statement = sql("data-export.md", "db/load_widget.sql")) {
-    const file = join(scratch, `export-${Math.random().toString(36).slice(2)}.ndjson`);
-    writeFileSync(file, lines.join("\n") + "\n");
-    const { loadNdjson } = await importBlock(blocks("data-export.md", "scripts/load-ndjson.ts")[0]);
-    await admin.query("truncate widget_import");
-    const loaded = await loadNdjson(admin, file, "widget_import");
-    await admin.query(statement);
-    return loaded;
+  // stages an Internal API export file the way the reference does, from a directory holding widget.ndjson
+  function stage(lines: string[], stageSql = sql("data-export.md", "scripts/stage-widgets.sql")) {
+    const dir = mkdtempSync(join(scratch, "stage-"));
+    writeFileSync(join(dir, "widget.ndjson"), lines.join("\n") + "\n");
+    writeFileSync(join(dir, "stage.sql"), stageSql);
+    psql(["-f", "stage.sql"], dir);
   }
+  function load(schema = "gadget_api_export", statement = sql("data-export.md", "scripts/load-widgets.sql")) {
+    const file = join(scratch, `load-${Math.random().toString(36).slice(2)}.sql`);
+    writeFileSync(file, statement);
+    psql(["-v", `export_schema=${schema}`, "-f", file]);
+  }
+  const apiLoad = (lines: string[], statement?: string) => {
+    stage(lines);
+    load("gadget_api_export", statement);
+  };
   const names = async (ids: number[]) =>
     Object.fromEntries((await admin.query("select id::int, name from widget where id = any($1)", [ids])).rows.map((row) => [row.id, row.name]));
 
-  it("loads an export file whose text has quotes, backslashes, tabs, and non-ASCII characters", async () => {
+  it("stages and loads an export file whose text has quotes, backslashes, tabs, and non-ASCII characters", async () => {
     const tricky = 'He said "hi" \\ C:\\temp\tünï 日本 \n second line';
-    const loaded = await load([record(200, tricky, "2026-11-01T00:00:00.000Z"), record(201, "plain", "2026-11-01T00:00:00.000Z")]);
-    assert.equal(loaded, 2);
+    apiLoad([record(200, tricky, "2026-11-01T00:00:00.000Z"), record(201, "plain", "2026-11-01T00:00:00.000Z")]);
     assert.deepEqual(await names([200, 201]), { 200: tricky, 201: "plain" });
     const { rows } = await admin.query("select shop_id::int, sku, created_at = '2026-01-01T00:00:00Z' as created_kept, updated_at = '2026-11-01T00:00:00Z' as updated_kept from widget where id = 200");
     assert.deepEqual(rows[0], { shop_id: 1, sku: null, created_kept: true, updated_kept: true });
   });
 
-  it("loads a file where a restarted export repeated a page", async () => {
+  it("restores a dump into its own schema with the reference's command, and loads it with the same script", async () => {
+    const reference = readFileSync(new URL("../../../skills/gadget/gadget-migration/references/data-export.md", import.meta.url), "utf8");
+    const restore = reference.match(/```sh\n(psql "\$DATABASE_URL" -1[\s\S]*?)```/)?.[1];
+    assert.ok(restore, "no restore command in data-export.md");
+    const commands = [...restore.matchAll(/-c "([^"]+)"/g)].map((m) => m[1]);
+    assert.deepEqual(commands, ["create schema gadget_export_first", "set local search_path to gadget_export_first"]);
+    // a dump shaped like Data export's: unqualified names, API identifiers, numeric ids
+    const dir = mkdtempSync(join(scratch, "dump-"));
+    writeFileSync(
+      join(dir, "data.sql"),
+      `SET standard_conforming_strings = on;
+create table "widget" ("id" numeric primary key, "shop" numeric, "name" text, "sku" text, "createdAt" timestamptz, "updatedAt" timestamptz);
+insert into "widget" values (220, 1, 'from the dump', 'SKU-220', '2026-01-01T00:00:00Z', '2026-11-01T00:00:00Z');
+`
+    );
+    psql(["-1", ...commands.flatMap((command) => ["-c", command]), "-f", "data.sql"], dir);
+    const { rows } = await admin.query("select table_schema from information_schema.tables where table_name = 'widget' and table_schema like 'gadget_export%'");
+    assert.deepEqual(rows.map((row) => row.table_schema), ["gadget_export_first"]);
+    load("gadget_export_first");
+    assert.deepEqual(await names([220]), { 220: "from the dump" });
+  });
+
+  it("keeps one copy of a record a restarted export wrote twice", async () => {
     const page = [record(210, "first", "2026-11-01T00:00:00.000Z"), record(211, "second", "2026-11-01T00:00:00.000Z")];
-    await load([...page, ...page, record(212, "third", "2026-11-01T00:00:00.000Z")]);
+    apiLoad([...page, ...page, record(212, "third", "2026-11-01T00:00:00.000Z")]);
     assert.deepEqual(await names([210, 211, 212]), { 210: "first", 211: "second", 212: "third" });
 
-    // the same upsert without `distinct on` fails on the repeated ids still sitting in widget_import
-    const withoutDistinct = sql("data-export.md", "db/load_widget.sql").replace(/select distinct on \(.*\)\n/, "select\n").replace(/order by .*\n/, "");
+    // staged without `distinct on`, the repeated ids of new records reach the upsert, which rejects them
+    const withoutDistinct = sql("data-export.md", "scripts/stage-widgets.sql").replace(/select distinct on \(.*\)\n/, "select\n").replace(/order by .*\n/, "");
     assert.doesNotMatch(withoutDistinct, /distinct on/);
-    await assert.rejects(admin.query(withoutDistinct), /cannot affect row a second time/);
+    const fresh = [record(213, "fourth", "2026-11-01T00:00:00.000Z")];
+    stage([...fresh, ...fresh], withoutDistinct);
+    assert.throws(() => load(), /cannot affect row a second time/);
   });
 
-  it("applies a catch-up export, and never lets an older copy overwrite a newer row", async () => {
-    await load([record(210, "renamed", "2026-11-05T00:00:00.000Z")]);
+  it("applies a later export, and never lets an older copy overwrite a newer row", async () => {
+    apiLoad([record(210, "renamed", "2026-11-05T00:00:00.000Z")]);
     assert.deepEqual(await names([210]), { 210: "renamed" });
-    await load([record(210, "stale", "2026-11-02T00:00:00.000Z")]);
+    apiLoad([record(210, "stale", "2026-11-02T00:00:00.000Z")]);
     assert.deepEqual(await names([210]), { 210: "renamed" });
-  });
-
-  it("loads more records than fit in one insert", async () => {
-    const many = Array.from({ length: 2500 }, (_, index) => record(1000 + index, `bulk ${index}`, "2026-11-01T00:00:00.000Z"));
-    assert.equal(await load(many), 2500);
-    const { rows } = await admin.query("select count(*)::int from widget where id between 1000 and 3499");
-    assert.equal(rows[0].count, 2500);
   });
 
   it("brings back a row the new app deleted, unless the load skips the ids in deleted_widget", async () => {
-    // the clause the catch-up steps tell you to add after `from widget_import`
+    // the clause the reference tells you to add after the load's from
     const reference = readFileSync(new URL("../../../skills/gadget/gadget-migration/references/data-export.md", import.meta.url), "utf8");
-    const clause = reference.match(/`(where \(doc->>'id'\)::bigint not in \(select id from deleted_widget\))` after `from widget_import`/)?.[1];
+    const clause = reference.match(/`(where id::bigint not in \(select id from deleted_widget\))` after `from :"export_schema"\.widget`/)?.[1];
     assert.ok(clause, "no deleted_widget clause in data-export.md");
-    const plain = sql("data-export.md", "db/load_widget.sql");
-    const skipDeleted = plain.replace("from widget_import\n", `from widget_import\n${clause}\n`);
+    const plain = sql("data-export.md", "scripts/load-widgets.sql");
+    const skipDeleted = plain.replace('from :"export_schema".widget\n', `from :"export_schema".widget\n${clause}\n`);
     assert.notEqual(skipDeleted, plain);
 
     await admin.query("create table deleted_widget (id bigint primary key)");
     try {
-      // the first export loads record 320, it changes in Gadget, and the new app deletes it before the catch-up
-      await load([record(320, "from Gadget", "2020-01-01T09:00:00.000Z")]);
+      // the first export loads record 320, it changes in Gadget, and the new app deletes it before the final load
+      apiLoad([record(320, "from Gadget", "2020-01-01T09:00:00.000Z")]);
       await admin.query("delete from widget where id = 320");
       await admin.query("insert into deleted_widget (id) values (320)");
-      const catchUp = [record(320, "changed in Gadget", "2020-01-01T10:05:00.000Z"), record(321, "new in Gadget", "2020-01-01T10:06:00.000Z")];
+      const final = [record(320, "changed in Gadget", "2020-01-01T10:05:00.000Z"), record(321, "new in Gadget", "2020-01-01T10:06:00.000Z")];
 
       // no row for on conflict to find, so the plain load inserts it again
-      await load(catchUp);
+      apiLoad(final);
       assert.deepEqual(await names([320, 321]), { 320: "changed in Gadget", 321: "new in Gadget" });
 
       await admin.query("delete from widget where id in (320, 321)");
-      await load(catchUp, skipDeleted);
+      apiLoad(final, skipDeleted);
       assert.deepEqual(await names([320, 321]), { 321: "new in Gadget" });
     } finally {
       await admin.query("drop table deleted_widget");
     }
   });
 
-  it("loses the new app's change to the catch-up when its update leaves updated_at alone", async () => {
-    await load([record(300, "from Gadget", "2020-01-01T09:00:00.000Z")]);
+  it("deletes only the rows at or below the boundary that a complete export no longer has", async () => {
+    const client = await admin.connect();
+    try {
+      await client.query("begin");
+      await client.query(`create schema gadget_export_final; create table gadget_export_final.widget (id numeric primary key)`);
+      await client.query("insert into widget (id, shop_id, name, updated_at) values (400, 1, 'still in Gadget', now()), (401, 1, 'deleted in Gadget', now()), (1000101, 1, 'the new app''s own', now())");
+      await client.query("insert into gadget_export_final.widget (id) values (400)");
+      // psql interpolates :"export_schema" as a quoted identifier
+      await client.query(sql("data-export.md", "scripts/delete-widgets.sql").replaceAll(':"export_schema"', '"gadget_export_final"'));
+      const { rows } = await client.query("select id::int from widget where id in (400, 401, 1000101) order by id");
+      assert.deepEqual(rows.map((row) => row.id), [400, 1000101]);
+    } finally {
+      await client.query("rollback");
+      client.release();
+    }
+  });
+
+  it("loses the new app's change to the final load when its update leaves updated_at alone", async () => {
+    apiLoad([record(300, "from Gadget", "2020-01-01T09:00:00.000Z")]);
     await admin.query("update widget set name = 'renamed in the new app' where id = 300");
-    await load([record(300, "changed in Gadget", "2020-01-01T10:05:00.000Z")]);
+    apiLoad([record(300, "changed in Gadget", "2020-01-01T10:05:00.000Z")]);
     assert.deepEqual(await names([300]), { 300: "changed in Gadget" });
   });
 
@@ -314,15 +361,15 @@ describe("data-export.md", { skip }, () => {
     await admin.query(sql("data-export.md", "db/migrations/widget_updated_at.sql"));
     try {
       // the same scenario with the trigger: the plain SQL update now moves updated_at, so the older copy is skipped
-      await load([record(310, "from Gadget", "2020-01-01T09:00:00.000Z")]);
+      apiLoad([record(310, "from Gadget", "2020-01-01T09:00:00.000Z")]);
       await admin.query("update widget set name = 'renamed in the new app' where id = 310");
-      await load([record(310, "changed in Gadget", "2020-01-01T10:05:00.000Z")]);
+      apiLoad([record(310, "changed in Gadget", "2020-01-01T10:05:00.000Z")]);
       assert.deepEqual(await names([310]), { 310: "renamed in the new app" });
 
       // a row the new app never touched takes Gadget's newer copy, and repeating that copy keeps Gadget's time
-      await load([record(311, "first", "2020-01-01T09:00:00.000Z")]);
-      await load([record(311, "second", "2020-01-01T10:05:00.000Z")]);
-      await load([record(311, "second", "2020-01-01T10:05:00.000Z")]);
+      apiLoad([record(311, "first", "2020-01-01T09:00:00.000Z")]);
+      apiLoad([record(311, "second", "2020-01-01T10:05:00.000Z")]);
+      apiLoad([record(311, "second", "2020-01-01T10:05:00.000Z")]);
       const gadgetTime = "select name, updated_at = '2020-01-01T10:05:00Z' as gadget_time from widget where id = 311";
       assert.deepEqual((await admin.query(gadgetTime)).rows[0], { name: "second", gadget_time: true });
 
@@ -333,10 +380,13 @@ describe("data-export.md", { skip }, () => {
       const { rows } = await admin.query("select updated_at = '2020-01-01T11:00:00Z' as kept from widget where id = 300");
       assert.equal(rows[0].kept, true);
 
-      // a trigger that always writes now() stamps the load time on a repeated copy instead
+      // a trigger that always writes now() stamps the load time on the row instead, so the next load skips Gadget's later change
       await admin.query("create or replace function set_updated_at() returns trigger language plpgsql as $$ begin new.updated_at := now(); return new; end; $$");
-      await load([record(311, "second", "2020-01-01T10:05:00.000Z")]);
-      assert.deepEqual((await admin.query(gadgetTime)).rows[0], { name: "second", gadget_time: false });
+      apiLoad([record(311, "third", "2020-01-01T12:00:00.000Z")]);
+      const stamped = await admin.query("select name, updated_at > '2020-01-02' as load_time from widget where id = 311");
+      assert.deepEqual(stamped.rows[0], { name: "third", load_time: true });
+      apiLoad([record(311, "fourth", "2020-01-01T13:00:00.000Z")]);
+      assert.deepEqual(await names([311]), { 311: "third" });
     } finally {
       await admin.query("drop trigger if exists widget_set_updated_at on widget; drop function if exists set_updated_at()");
     }

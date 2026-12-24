@@ -307,7 +307,7 @@ Stores installed under Gadget never run the new install code, so create their qu
 
 ```typescript
 // in scripts/create-shop-queues.ts
-// run on the host before the switch, and again after the catch-up load: node build/create-shop-queues.js
+// run on the host before the switch, and again after the final load: node build/create-shop-queues.js
 import prisma from "../app/db.server";
 import { createShopQueue } from "../app/tasks.server";
 
@@ -356,8 +356,8 @@ The order in [cutover.md](../cutover.md) and the guide's [cutover section](https
 
 - **The allowlist outside the United States.** Gadget's `396982` already covers Cloud Run in the United States. Elsewhere, add the region's country, such as Belgium for `europe-west1`, or add a Cloud NAT address next to `396982`. That address covers only services and jobs deployed with `--network=default --subnet=default --vpc-egress=all-traffic`, so give those flags to each one that calls Shopify, the backfill job included ([IP allowlists](https://docs.gadget.dev/guides/moving-to-another-platform/google-cloud#ip-allowlists)).
 - **Scheduler jobs run as soon as they exist.** Create them paused (`gcloud scheduler jobs create http ...` then `gcloud scheduler jobs pause prune-audit-logs --location=us-central1`) and resume them in the "Move scheduled work" step.
-- **Per-store queues for existing stores.** Run `scripts/create-shop-queues.ts` before the switch, and again after the catch-up load, for stores that installed in between. `enqueueForShop` covers a store missed after that.
-- **Load records as `postgres`**, from `migrate-database-url`, because the load writes every store's rows without `app.shop_id` ([Rewrite permissions and shop tenancy](https://docs.gadget.dev/guides/moving-to-another-platform/google-cloud#rewrite-permissions-and-shop-tenancy)). The Cloud SQL Auth Proxy works until pooling is on. After that, the catch-up load connects straight to port 5432, or uses [common.md](common.md#load-records-through-any-pooler)'s one-transaction script.
+- **Per-store queues for existing stores.** Run `scripts/create-shop-queues.ts` before the switch, and again after the final load, for stores that installed in between. `enqueueForShop` covers a store missed after that.
+- **Load records as `postgres`**, from a **PostgreSQL dump (.sql)** exported to a ZIP or S3, with `migrate-database-url`, because the load writes every store's rows without `app.shop_id` ([Rewrite permissions and shop tenancy](https://docs.gadget.dev/guides/moving-to-another-platform/google-cloud#rewrite-permissions-and-shop-tenancy)). The Cloud SQL Auth Proxy works until pooling is on. After that, the final load connects straight to port 5432, which bypasses the pool.
 - **Deploys don't cut off jobs.** Requests in progress finish on the old revision. An instance stopped for other reasons gets 10 seconds after `SIGTERM`, so the task's retry is what saves the job.
 - **Rollback:** `gcloud run services update-traffic my-app-web --to-revisions=<revision>=100`, then the next `scripts/deploy.sh` moves traffic back to the latest. It doesn't undo migrations.
 

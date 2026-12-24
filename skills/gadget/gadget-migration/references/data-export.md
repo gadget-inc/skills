@@ -2,24 +2,119 @@
 
 ## What is this?
 
-Gadget stores each model's records in Postgres, but you can't connect to that database. Records leave through one of two doors:
-
-| | Data editor CSV export | Internal API |
-|---|---|---|
-| Scope | One model, records matching the current search | Any model, any filter |
-| Speed | One export per environment at a time, emailed as a link valid for 3 days | 250 records per request, as fast as your rate limits allow |
-| Restartable | No | Yes, from the last cursor |
-| Good for | Models under about 250,000 records, and spot checks | Everything else |
-
-Both count against the environment's request and database rate limits, so run large exports outside busy hours.
+You can't connect to a Gadget app's database, but **Settings** > **Data export** in the editor copies it out: every row of the models and fields you choose, with their ids, and uploaded files, source code, and non-secret environment variables if you want them. Use it for the first export and the final one. The [Internal API script](#export-with-the-internal-api) is the fallback for what Data export doesn't do: only some rows, such as one store's in a staged move; password hashes; and only the records changed since the first export.
 
 Run `scripts/inventory.ts` first. Its model table says which models to export, which to backfill from Shopify, and which to skip.
 
+## Export with Data export
+
+Open **Settings** > **Data export**, pick **production** under **Environment to export**, and choose the models and fields. Keep `id` on every model: relationships point at it. Then pick a destination:
+
+| Destination | When to use it |
+|---|---|
+| **PostgreSQL database** | Gadget can reach the database over the internet with verified TLS. Records go into a new schema |
+| **Download a ZIP** | The database is private or isn't Postgres. Download it within 3 days. The compressed ZIP can be 50 GB at most |
+| **S3-compatible storage** | The same contents as the ZIP, in a private bucket, including exports too large for a ZIP |
+
+Uploaded files only go to a ZIP or S3, so export them that way even when records go to Postgres.
+
+### To a PostgreSQL database
+
+Create a role for the export as the database admin. Replace `postgres` with the role that reads and drops the export schemas:
+
+```sql
+create role gadget_export login password '<a long random password>';
+grant create on database my_app to gadget_export;
+grant gadget_export to postgres;
+```
+
+Give Data export a connection string such as `postgresql://gadget_export:<password>@db.example.com/my_app?sslmode=require`, with a public hostname and no options other than `sslmode` and `channel_binding`. Gadget verifies the certificate and hostname. For a private CA, paste its PEM under **Custom TLS certificate authority**. If the database requires channel binding, or can't accept Gadget's connection without loosening its network rules, use a ZIP or S3.
+
+Click **Test connection**, then **Export to PostgreSQL**. **Recent exports** shows the schema name and row counts when it finishes. Each export creates a new schema, and one ending in `_loading` didn't finish. One export runs at a time per app.
+
+### To a ZIP or S3
+
+Choose **PostgreSQL dump (.sql)** for Postgres or **JSON Lines (.ndjson)** for any other database, and under **Customize contents** add uploaded files, source code, or non-secret environment variables. For S3, give the endpoint, a private bucket, the signing region, and credentials that can only upload to that bucket and abort multipart uploads. Add a session token for temporary credentials under **Connection options**.
+
+`manifest.json` lists each model's row count, its field and column names, and the password fields left out. JSON Lines are under `data/<model>/`. Restore the dump into a schema of its own, over a direct connection, not a pooler:
+
+```sh
+psql "$DATABASE_URL" -1 -v ON_ERROR_STOP=1 \
+  -c "create schema gadget_export_first" \
+  -c "set local search_path to gadget_export_first" \
+  -f data.sql
+```
+
+From S3, decompress `data.sql.gz` first. Use another schema, such as `gadget_export_final`, for the final export.
+
+### What the export holds
+
+- Tables and columns are named with API identifiers, so quote mixed-case names such as `"createdAt"`. Namespaced models keep their namespace, and `manifest.json` maps names the dump had to shorten. `id` is the primary key when you select it. There are no other constraints or indexes.
+- Ids, belongsTo fields, and numbers are `numeric` columns, and JSON Lines writes them as strings, to keep their precision. Rich text, files, role assignments, JSON, vectors, and multiple-value enums are `jsonb`.
+- A belongsTo field holds the parent's id under the field's name, such as `shop`. Rich text holds `{ markdown }`. Role assignments hold role keys, the `storageKey` of each role in `accessControl/permissions.gadget.ts`, such as `Role-Shopify-App` for `shopify-app-users`, so map them to the names your new code checks. File fields hold `fileName`, `mimeType`, and `byteSize`, plus the file's `path` in the export when it includes uploaded files.
+- Password fields, computed fields, and hasMany, hasOne, and hasManyThrough fields are left out. Export the join model of a hasManyThrough like any other model.
+- Encrypted strings and Shopify access and refresh tokens are plaintext. Keep the export where only you can read it, encrypt those values again on the new platform, and delete the export files and schemas when you finish.
+
+### It isn't a snapshot
+
+Data export notes each model's highest id when it starts, then reads rows in id order from a read replica. A row created after that is missing, a row changed after its read is stale, and the replica can lag behind. So export twice:
+
+1. **First export,** while Gadget still runs. Note the time before it starts, in case you need the Internal API catch-up. Load it, and rehearse the load until it's routine.
+2. **Final export,** after writes to Gadget stop and its queue drains ([cutover.md](cutover.md)). Let the replica catch up, export into a new schema, load it with the same script, and compare row counts and the newest rows with Gadget's.
+
+## Load the records
+
+Load parents before children, with the same script for the first and final export. It reads from whichever schema holds the export:
+
+```sql
+-- in scripts/load-widgets.sql
+-- run with: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -v export_schema=gadget_export_first -f scripts/load-widgets.sql
+insert into widget (id, shop_id, name, sku, created_at, updated_at)
+select id::bigint, shop::bigint, name, sku, "createdAt", "updatedAt"
+from :"export_schema".widget
+on conflict (id) do update
+  set shop_id = excluded.shop_id, name = excluded.name, sku = excluded.sku, updated_at = excluded.updated_at
+  -- keeps a row the new app changed after the export
+  where widget.updated_at < excluded.updated_at;
+```
+
+The `where` clause keeps the final load from putting Gadget's older copy over a row the new app changed, but only if the new app moved `updated_at` when it changed the row. If the new app updates record 42 at 11:10 with plain SQL that leaves `updated_at` at 09:00, the 11:20 final load writes Gadget's 10:05 copy over the change. Gadget set `updatedAt` to `statement_timestamp()` on every update and upsert, and the new app has to do the same. Prisma's `@updatedAt` covers only the writes Prisma makes. For every other writer, set `updated_at` in the update or add a trigger. Either way, give `created_at` and `updated_at` a default of `now()`, because Gadget set both and the schema files list neither.
+
+A trigger that always writes the current time breaks the load instead: it stamps each loaded row with the time of the load, so the final load skips a change Gadget made between the first export and the first load. This one fills in `updated_at` only when an update changed the row and left the column alone:
+
+```sql
+-- in db/migrations/widget_updated_at.sql
+create function set_updated_at() returns trigger language plpgsql as $$
+begin
+  -- the load sets updated_at itself
+  if new.updated_at is not distinct from old.updated_at and new is distinct from old then
+    new.updated_at := statement_timestamp();
+  end if;
+  return new;
+end;
+$$;
+
+create trigger widget_set_updated_at before update on widget
+for each row execute function set_updated_at();
+```
+
+**Skip rows the new app deleted.** The `where` clause can't protect a row that no longer exists: a record the new app deleted before the final load has no row for `on conflict` to find, so the load inserts it again. If the new app deletes rows of this model before then, save each deleted id in a table such as `deleted_widget`, from the code that deletes or with an `after delete` trigger, and add `where id::bigint not in (select id from deleted_widget)` after `from :"export_schema".widget`.
+
+**Remove the records Gadget deleted.** A record deleted in Gadget is just missing from the final export. Delete only against an export that finished and holds every surviving id of the model, never against a changes-only catch-up, and limit the delete to ids at or below the sequence boundary from [schema-mapping.md](schema-mapping.md#move-sequences-after-loading), because the new app's own rows start above it. Run the same conditions as a `select` first:
+
+```sql
+-- in scripts/delete-widgets.sql
+delete from widget
+-- the value you passed to setval
+where id <= 1000100
+  and not exists (select 1 from :"export_schema".widget exported where exported.id::bigint = widget.id);
+```
+
 ## Export with the Internal API
 
-The Internal API reads every stored field, including ones the Public API hides, and ignores your roles' permissions and filters. It only accepts system admin callers: create an API key in the **production** environment's **Settings** > **API keys** and turn **Access control** off. Delete the key when the export is done.
+The Internal API reads every stored field, including password hashes, and ignores your roles' permissions and filters. It only accepts system admin callers: create an API key in the **production** environment's **Settings** > **API keys** and turn **Access control** off. Delete the key when you're done. Its requests count against the environment's request and database rate limits, so run large exports outside busy hours.
 
-This script writes one model to newline-delimited JSON. It waits and retries when a request fails, and a run that stops partway continues from the last page it finished when you start it again:
+The script writes one model to newline-delimited JSON, 250 records per request, so a 2.4 million record model takes 9,600 requests. It waits and retries when a request fails, and a run that stops partway continues from the last page it finished when you start it again. For filtered rows, change `filter`:
 
 ```typescript
 // in scripts/export-model.ts
@@ -38,8 +133,8 @@ if (!manager?.findMany) throw new Error(`no model named ${model}`);
 const name = model.replaceAll("/", ".") + (since ? ".changes" : "");
 const output = `${name}.ndjson`;
 const checkpoint = `${name}.cursor`;
-// with a second argument, export only records changed after that time
-const filter = since ? { updatedAt: { greaterThan: since } } : undefined;
+// with a second argument, export only records changed at or after that time
+const filter = since ? { updatedAt: { greaterThanOrEqual: since } } : undefined;
 
 async function fetchPage(after: string | undefined) {
   for (let attempt = 1; ; attempt++) {
@@ -68,168 +163,59 @@ for (;;) {
   writeFileSync(checkpoint, cursor!); // written after the page, so a restart never skips records
 }
 
-// a finished run deletes its checkpoint, so the next run, such as the second catch-up, starts from the first page
+// a finished run deletes its checkpoint, so the next run, such as a second catch-up, starts from the first page
 rmSync(checkpoint, { force: true });
 console.log(`exported ${exported} records from ${model}`);
 ```
 
-At 250 records per request, a 2.4 million record model takes 9,600 requests. Pages come back in id order, so a restart from the saved cursor continues where it left off. If a run dies between writing a page and saving the cursor, the restart writes that page again, so load the file with an upsert on `id`, not a plain insert:
+For a catch-up, pass the time you noted before the first Data export started. The file holds only records changed since, so it can't tell you what Gadget deleted. Each run appends to its file, so move the previous file aside before a second catch-up.
+
+A run that dies between writing a page and saving the cursor writes that page again on restart. Stage the file into a table shaped like Data export's, keeping the newest copy of each id, and pass `export_schema=gadget_api_export` to the load script above. CSV mode with quote and delimiter characters that never appear in the file keeps the backslashes inside JSON strings:
 
 ```sql
--- in db/load_widget.sql
--- widget_import has one jsonb column, doc, holding one exported record per row
-insert into widget (id, shop_id, name, sku, created_at, updated_at)
-select distinct on ((doc->>'id')::bigint)
-  (doc->>'id')::bigint,
-  (doc->>'shop')::bigint,
-  doc->>'name',
-  doc->>'sku',
-  (doc->>'createdAt')::timestamptz,
-  (doc->>'updatedAt')::timestamptz
-from widget_import
-order by (doc->>'id')::bigint, (doc->>'updatedAt')::timestamptz desc
-on conflict (id) do update
-set shop_id = excluded.shop_id, name = excluded.name, sku = excluded.sku, updated_at = excluded.updated_at
-where widget.updated_at <= excluded.updated_at;
+-- in scripts/stage-widgets.sql
+-- run with: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/stage-widgets.sql, next to widget.ndjson
+create schema if not exists gadget_api_export;
+drop table if exists gadget_api_export.widget_import, gadget_api_export.widget;
+create table gadget_api_export.widget_import (record jsonb);
+
+\copy gadget_api_export.widget_import (record) from 'widget.ndjson' with (format csv, quote e'\x01', delimiter e'\x02')
+
+create table gadget_api_export.widget as
+select distinct on ((record->>'id')::bigint)
+  (record->>'id')::numeric as id,
+  (record->>'shop')::numeric as shop,
+  record->>'name' as name,
+  record->>'sku' as sku,
+  (record->>'createdAt')::timestamptz as "createdAt",
+  (record->>'updatedAt')::timestamptz as "updatedAt"
+from gadget_api_export.widget_import
+-- keeps the newest copy of a record that appears twice
+order by (record->>'id')::bigint, (record->>'updatedAt')::timestamptz desc;
 ```
 
-The `distinct on` keeps the newest copy when a record appears twice in one file. Without it, Postgres rejects the statement with `ON CONFLICT DO UPDATE command cannot affect row a second time`.
+For a catch-up, point `\copy` at `widget.changes.ndjson`.
 
-The `where` clause stops the catch-up load from putting Gadget's older copy over a row the new app changed, but only if the new app moved `updated_at` when it changed the row. If the new app updates record 42 at 11:10 with plain SQL that leaves `updated_at` at 09:00, the 11:20 catch-up load writes Gadget's 10:05 copy over the change ([the guide's example](https://docs.gadget.dev/guides/moving-to-another-platform#load-your-records)). Gadget set `updatedAt` to `statement_timestamp()` on every update and upsert, and the new app has to do the same. Prisma's `@updatedAt` covers only the writes Prisma makes. For every other writer, set `updated_at` in the update or add a trigger. Either way, give `created_at` and `updated_at` a default of `now()`, because Gadget set both and the schema files list neither.
+The Internal API returns some values differently from Data export: numbers as JSON numbers, which lose precision past about 15 significant digits; role assignments as role names, such as `["shopify-app-users"]`; passwords as `{ "hash": "$2b$10$..." }` ([users-and-auth.md](users-and-auth.md)); and files with a `url` that expires 3 hours after the read for private files, so download each file as soon as you read its record.
 
-A trigger that always writes the current time breaks the load instead: it stamps each loaded row with the time of the load, so the next catch-up skips a change Gadget made between that export and that load. This one fills in `updated_at` only when an update changed the row and left the column alone:
+## Uploaded files
 
-```sql
--- in db/migrations/widget_updated_at.sql
-create function set_updated_at() returns trigger language plpgsql as $$
-begin
-  -- the load sets updated_at itself, and a load that repeats a copy the table has changes nothing
-  if new.updated_at is not distinct from old.updated_at and new is distinct from old then
-    new.updated_at := statement_timestamp();
-  end if;
-  return new;
-end;
-$$;
-
-create trigger widget_set_updated_at before update on widget
-for each row execute function set_updated_at();
-```
-
-This function fills `widget_import` from the file, 1,000 lines per insert. It avoids `copy`, whose text format treats the backslashes inside JSON strings as its own escapes:
-
-```typescript
-// in scripts/load-ndjson.ts
-import { createReadStream } from "node:fs";
-import { createInterface } from "node:readline";
-import type { Pool } from "pg";
-
-// table is a name you chose, never user input
-export async function loadNdjson(pool: Pool, file: string, table: string): Promise<number> {
-  let batch: string[] = [];
-  let loaded = 0;
-  const flush = async () => {
-    if (!batch.length) return;
-    await pool.query(`insert into ${table} (doc) select value from jsonb_array_elements($1::jsonb)`, [`[${batch.join(",")}]`]);
-    loaded += batch.length;
-    batch = [];
-  };
-  for await (const line of createInterface({ input: createReadStream(file) })) {
-    if (!line.trim()) continue;
-    batch.push(line);
-    if (batch.length === 1000) await flush();
-  }
-  await flush();
-  return loaded;
-}
-```
-
-## Catch up on records that change during the export
-
-The export is not a snapshot. It reads pages over minutes or hours while your app keeps writing, so a record that changes after its page was read is stale in the file. Four steps close the gap:
-
-1. **Note the time before the first export starts.**
-2. **Export changes after traffic stops.** Pass that time as the second argument, and the script writes only records with a newer `updatedAt` to `widget.changes.ndjson`. Load it with the same upsert. Run it once before cutover to shrink the gap and once after writes to Gadget stop. Each run appends to `widget.changes.ndjson`, so move the previous file aside before the second run.
-3. **Skip rows the new app deleted.** The upsert's `where` clause can't protect a row that no longer exists: a record that changed in Gadget after the first export and that the new app then deleted has no row for `on conflict` to find, so the catch-up load inserts it again. If the new app deletes rows of this model before the catch-up load, save each deleted id in a table such as `deleted_widget` until the load runs, from the code that deletes or with an `after delete` trigger, and add `where (doc->>'id')::bigint not in (select id from deleted_widget)` after `from widget_import` ([Load your records](https://docs.gadget.dev/guides/moving-to-another-platform#load-your-records)).
-4. **Remove deleted records.** A deleted record is gone from Gadget, so no export mentions it. Export the ids again with `select: ["id"]` and delete rows in your table whose id is missing. Delete only rows imported from Gadget: limit the delete to ids below the value you set the sequence to in [schema-mapping.md](schema-mapping.md#move-sequences-after-loading), because the new app's own rows start above it and Gadget never had them. Delete only after that id export reached its last page, where `hasNextPage` is false. A run that stopped at 1.8 million of 2.4 million ids lists 600,000 live records as missing, and the delete removes all of them.
-
-Gadget sets `updatedAt` on every save, through an action or the Internal API, unless your code writes `updatedAt` itself. The upsert above compares Gadget's `updatedAt`, so keep that value in your table and don't replace it with the time you loaded the row.
+Select **Uploaded files attached to records** in a ZIP or S3 export, and keep `id` so each path includes the record's id, as in `uploads/widget/123/manual`. Each file field's `path` names its file, and `uploads.ndjson`, where the export has one, lists them all. Copy the objects to your storage and save each key, file name, MIME type, and size on its record. Public file URLs you stored elsewhere, such as in Shopify metafields or emails, should point at the new storage before you delete the Gadget app. Gadget doesn't guarantee they keep working after that. [files-and-storage.md](files-and-storage.md) covers uploads and downloads after the move.
 
 ## Values that need care
 
-| Field type | What the Internal API returns | What to do |
-|---|---|---|
-| id | A number in a string, such as `"123"` | Keep it. Relationships point at it |
-| Shopify model ids | The Shopify resource id, such as `"5123456789"` | Keep it. `shopifySync` and `shopifyGdprRequest` records are Gadget's own and use Gadget ids |
-| BelongsTo | The related id in a string, under the field's name, such as `"shop": "42"` | Load into the `shop_id` column. Inside actions the same value is `record.shopId` |
-| Number | A JSON number | Exact up to about 15 significant digits. Gadget stored a `decimal`, so longer values lose precision on the way out |
-| DateTime | An ISO string in UTC, such as `"2026-11-07T00:00:00.000Z"` | Load into `timestamptz`. For a field without a time, cast to `date` |
-| Enum | A string, or an array when the field allows several values. An empty multiple-value field is `[]`, not `null` | |
-| RichText | `{ "markdown": "..." }` | Store the `markdown` string |
-| JSON | The stored value, which can be an object, array, string, number, or boolean | Load into `jsonb` |
-| Vector | An array of numbers | Load into a pgvector column |
-| Password | `{ "hash": "$2b$10$..." }` | A bcrypt hash. See [users-and-auth.md](users-and-auth.md) |
-| EncryptedString | The decrypted plaintext | Gadget holds the key. Encrypt it again on the new platform before you store it |
-| File | `{ url, fileName, mimeType, byteSize, storageToken }` | Download from `url` soon after reading: private file URLs expire after 3 hours. Drop `storageToken`, which only Gadget can read |
-| RoleAssignments | Role names, such as `["shopify-app-users"]` | The CSV export writes role keys instead, such as `Role-Shopify-App` |
-| `state` on `shopifyShop` | A nested object, such as `{ "created": "installed" }` | Store `installed` or `uninstalled`. See [schema-mapping.md](schema-mapping.md) |
-| `shopifyShop` tokens | `accessToken`, `refreshToken`, and their expiry times | Read [shopify-tokens.md](shopify-tokens.md) before using them |
+- **Ids:** keep them. Records in Shopify models use Shopify's ids, except `shopifySync` and `shopifyGdprRequest`, which use Gadget's.
+- **Numbers:** Gadget stored a `decimal`, so load them into `numeric`.
+- **DateTime without a time:** load into `date`.
+- **Multiple-value enums and role assignments:** an empty one is `[]`, not `null`.
+- **`state` on `shopifyShop`:** nested, such as `{ "created": "installed" }`. Store `installed` or `uninstalled` ([schema-mapping.md](schema-mapping.md)).
+- **`shopifyShop` tokens:** exported tokens go stale. Read them fresh at the handoff ([shopify-tokens.md](shopify-tokens.md)).
 
-Computed fields are left out unless you name them in `select`.
-
-**Stored records can break your validations.** Gadget runs validations when an action saves a record. Records written through the Internal API, or saved before you added a validation, were never checked, and the Internal API returns them as they are. Count the nulls and empty strings in a column before you add `not null` to it ([schema-mapping.md](schema-mapping.md)).
-
-## Copy files to new storage
-
-Read each record, download its file right away, and upload it under a key you control:
-
-```typescript
-// in scripts/copy-files.ts
-import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
-
-const s3 = new S3Client({});
-for (const record of page) {
-  const file = record.manual; // a File field
-  if (!file?.url) continue;
-  const response = await fetch(file.url); // private URLs expire 3 hours after the read
-  if (!response.ok) throw new Error(`download failed for widget ${record.id}: ${response.status}`);
-  await s3.send(new PutObjectCommand({
-    Bucket: process.env.BUCKET!,
-    Key: `widget/${record.id}/manual/${file.fileName}`,
-    Body: Buffer.from(await response.arrayBuffer()),
-    ContentType: file.mimeType,
-  }));
-}
-```
-
-`Buffer.from(await response.arrayBuffer())` holds the whole file in memory. Gadget accepts direct uploads up to 10 GB, so if your app used them, stream the response body with `Upload` from `@aws-sdk/lib-storage`. [files-and-storage.md](files-and-storage.md) covers uploads and downloads after the move.
-
-Store the key, file name, MIME type, and size in the new table. Public file URLs you stored elsewhere, such as in Shopify metafields or emails, should point at the new storage before you delete the Gadget app. Gadget doesn't guarantee they keep working after that.
-
-## Export from the data editor
-
-Use the CSV export for small models only. It works reliably up to about 250,000 records, and wide records fail sooner: 500,000 `shopifyOrder` records can run the export out of memory. A failed export starts again from the first record, and when every attempt fails, no email arrives. For anything larger, use the Internal API script above. If a browser download of the file stops partway, download it again from the start, because resuming it can corrupt the file.
-
-Open the model, then **More options** > **Export to CSV**. The export includes every stored field, including hidden ones such as `shopifyShop.accessToken`, and leaves out computed fields and related models. Gadget sends no email when no records match. Values to convert on import:
-
-- **DateTime:** milliseconds since 1 January 1970, such as `1762473600000`.
-- **Number:** a plain number, such as `12.5`.
-- **Boolean:** `1` for true and an empty cell for false. A boolean that was never set is also an empty cell.
-- **RichText, File, Password, JSON objects, RoleAssignments, and Enum fields with several values:** JSON, such as `{"markdown":"..."}` or `["new","sale"]`.
-- **BelongsTo:** a column named after the field, such as `customer`, holding the related id.
-- **RoleAssignments:** role keys, not names. A role's key is its `storageKey` in `accessControl/permissions.gadget.ts`: `Role-Shopify-App` for `shopify-app-users`, `sysadmin` for `system-admin`.
-- **Password and EncryptedString:** the bcrypt hash and the plaintext. Keep the file somewhere only you can read it.
-- **Null and empty string:** both are an empty cell, so the CSV can't tell them apart. Use the Internal API when the difference matters.
+**Stored records can break your validations.** Gadget runs validations when an action saves a record. Records written through the Internal API, or saved before you added a validation, were never checked. Count the nulls and empty strings in a column before you add `not null` to it ([schema-mapping.md](schema-mapping.md)).
 
 ## Shopify models
 
-Don't export records in Shopify models. Backfill them from Shopify instead ([shopify-sync.md](shopify-sync.md)), and export only the fields your app added to them, such as a `reviewed` flag on `shopifyOrder`:
-
-```typescript
-// in scripts/export-added-fields.ts
-const page = await api.internal.shopifyOrder.findMany({ first: 250, after: cursor, select: ["id", "reviewed"] });
-```
-
-Join them back on the Shopify id after the backfill. Fields connected to a Shopify metafield are Shopify's data too, so the backfill covers them: read the metafields with the resource. The inventory script lists both kinds.
+Don't export the data in Shopify models. Backfill it from Shopify instead ([shopify-sync.md](shopify-sync.md)), and in Data export select only `id` and the fields your app added, such as a `reviewed` flag on `shopifyOrder`. Join them back on the Shopify id after the backfill. Fields connected to a Shopify metafield are Shopify's data too, so the backfill covers them: read the metafields with the resource. The inventory script lists both kinds.
 
 Three models are not Shopify's data, so Shopify can't give them back:
 
@@ -240,10 +226,11 @@ Three models are not Shopify's data, so Shopify can't give them back:
 ## Common pitfalls
 
 - **Exporting from development.** Development environments usually hold test data. Use production.
-- **Changing ids on import.** Every BelongsTo that points at the record breaks.
-- **Reading all records, then downloading all files.** By the time you reach the last file, its URL has expired.
-- **Loading with plain inserts.** A restarted export repeats one page. Upsert on `id`.
-- **Treating the first export as final.** Records changed during the export are stale. Run the catch-up export after writes stop.
+- **Leaving `id` out of a model's fields.** Every BelongsTo that points at the record breaks.
+- **Loading the `_loading` schema.** That export didn't finish.
+- **Loading with plain inserts.** The final load and a restarted Internal API export both repeat rows. Upsert on `id`.
+- **Treating the first export as final.** Records changed during it are stale or missing. Export again after writes stop.
+- **Deleting against a partial id list.** A changes-only catch-up, or an export that stopped partway, lists live records as missing, and the delete removes them.
 - **Forgetting the sequence.** After loading a table with its own id sequence, move it past the highest id ([schema-mapping.md](schema-mapping.md)).
 
 ## Related references
@@ -251,4 +238,5 @@ Three models are not Shopify's data, so Shopify can't give them back:
 - [schema-mapping.md](schema-mapping.md): the tables you load into
 - [shopify-sync.md](shopify-sync.md): the backfill that replaces exporting Shopify models
 - [files-and-storage.md](files-and-storage.md): file uploads and downloads after the move
-- [cutover.md](cutover.md): when the final catch-up export runs
+- [users-and-auth.md](users-and-auth.md): password hashes from the Internal API
+- [cutover.md](cutover.md): when the final export runs

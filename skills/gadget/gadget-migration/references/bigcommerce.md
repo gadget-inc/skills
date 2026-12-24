@@ -20,7 +20,7 @@ That makes this move smaller than a Shopify one. There is no data sync to rebuil
 
 A BigCommerce access token does not rotate or expire on a timer. Both apps can call the API with the same token during the move. BigCommerce replaces a store's token only when you change the app's OAuth scopes or the store owner's email changes. Then the merchant accepts the change the next time they open the app, and the app receives a new auth callback.
 
-Export `bigcommerce/store` with the Internal API ([data-export.md](data-export.md)). Each record has the `storeHash` and the `accessToken`. Keep the same client id and client secret in the new app: it is the same app in BigCommerce's Developer Portal, pointed at new callback URLs.
+Export `bigcommerce/store` with Data export like any other model ([data-export.md](data-export.md)). Each record has the `storeHash` and the `accessToken`. Keep the same client id and client secret in the new app: it is the same app in BigCommerce's Developer Portal, pointed at new callback URLs.
 
 Do not change scopes during the move. A scope change makes BigCommerce send a fresh auth callback to whichever app the callback URL points at, and the other app's copy of the token stops working.
 
@@ -154,7 +154,7 @@ Models in the `bigcommerce` namespace live in `api/models/bigcommerce/<model>/` 
 
 1. Deploy the new app with the same client id and secret, load the exported stores and custom models, and move each id sequence with the gap from [schema-mapping.md](schema-mapping.md#move-sequences-after-loading). The new app writes records from step 2 on, and Gadget's records from the catch-up need ids below them.
 2. Register the new app's webhooks for every store. Both apps now receive every event, so make sure the new app's writes to BigCommerce and its emails are off, or the Gadget app's are.
-3. Stop writes in Gadget, turn off its scheduled actions, let its queue drain, and run the catch-up export from [data-export.md](data-export.md#catch-up-on-records-that-change-during-the-export) and load it, as in steps 1 to 3 of the "Cutover without Shopify" section of [non-shopify-apps.md](non-shopify-apps.md#cutover-without-shopify). Without this step, every record Gadget wrote after the first export stays behind. Turn on the new app's cron jobs after the load.
+3. Stop writes in Gadget, turn off its scheduled actions, let its queue drain, and run the final export from [data-export.md](data-export.md#it-isnt-a-snapshot) and load it, as in steps 1 to 3 of the "Cutover without Shopify" section of [non-shopify-apps.md](non-shopify-apps.md#cutover-without-shopify). Without this step, every record Gadget wrote after the first export stays behind. Turn on the new app's cron jobs after the load.
 4. Change the four callback URLs in the Developer Portal. Merchants who open the app now load the new one.
 5. Remove the webhook triggers from the Gadget app's actions and deploy it. Gadget unregisters webhooks that no longer have a trigger. Then list each store's webhooks and delete any that still point at the Gadget URL.
 6. Keep the Gadget app until the records match.

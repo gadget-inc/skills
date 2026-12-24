@@ -448,7 +448,7 @@ The order in [cutover.md](../cutover.md) and the guide's [Cut over to the new pl
 - **Scheduled jobs run as soon as they exist:** create them in the Move scheduled work step, with `CREATE_SCHEDULED_JOBS=1 bash scripts/azure-apps.sh ...`, or with the `prune-audit-logs` command from that script on its own.
 - **Background actions with a future `startAt`:** send each one again as a scheduled message with `sender.scheduleMessages(message, startAt)`, with its Gadget id as the `messageId`.
 - **Backfill on Azure:** one message per store on `long-jobs`, which up to 20 executions run at once. Count their connections with the apps' replicas.
-- **Load records as `myadmin` on port 5432,** from an address you add to the firewall for the load and remove afterwards. The load writes every store's rows without setting `app.shop_id`.
+- **Load records as `myadmin` on port 5432,** from a **PostgreSQL dump (.sql)** exported to a ZIP or S3, and from an address you add to the firewall for the load and remove afterwards. The load writes every store's rows without setting `app.shop_id`.
 - **Resize before the day, not on it:** a larger compute size keeps the old `max_connections`, and setting it restarts the server.
 - **App users in Entra External ID:** the just-in-time endpoint gets the typed password as an RSA-encrypted JWE with a `nonce` it must send back, and it needs the exported Gadget hashes until every user has signed in once. Keep the hashes and the endpoint after the switch.
 - **Rollback:** `az containerapp update --image` with the previous tag, for the web app, the worker, and each job. Single revision mode has no way to move traffic back to an earlier revision, and migrations stay applied.

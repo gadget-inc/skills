@@ -49,7 +49,6 @@ Three checks need Render itself:
 | `prepared statement "s0" already exists` through `connectionPoolString` | Render doesn't publish its PgBouncer version, and its pool string has no query string for `pgbouncer=true` | Add the parameter in code, as in [Connect through the connection pool](https://docs.gadget.dev/guides/moving-to-another-platform/render#connect-through-the-connection-pool) |
 | `job stalled more than allowable limit` after two deploys close together, or after an environment group edit | Each deploy killed a job that outlived the shutdown delay, and a group edit redeploys every linked service with auto-deploy on | Jobs shorter than `maxShutdownDelaySeconds`, or a Workflows task ([Check your host's time limits](https://docs.gadget.dev/guides/moving-to-another-platform/render#check-your-host-s-time-limits)) |
 | `Failed to run task:` from `startTask`, a `ClientError` with `statusCode` `429` | More starts a minute than the workspace's limit, which depends on its plan ([API rate limits](https://render.com/docs/workflows-limits#api-rate-limits)). Render rejects them instead of queuing | Start runs from a rate-limited queue, as in the example below |
-| `relation "widget_import" already exists` on a second load | The load script ran through the pool URL, port 6432 | Use the external URL from the database's **Info** page, port 5432 ([Load your records](https://docs.gadget.dev/guides/moving-to-another-platform/render#load-your-records)) |
 
 ## Complete examples
 
@@ -259,6 +258,7 @@ A concurrency limit needs the same treatment. Each worker's `concurrency` option
 The order in [cutover.md](../cutover.md) holds. On Render, per [Cut over to the new platform](https://docs.gadget.dev/guides/moving-to-another-platform/render#cut-over-to-the-new-platform):
 
 - **Backfill:** `render jobs create <worker-service-id> --start-command "npm run backfill"` runs it inside Render with the worker's latest build and variables, which Shopify's allowlist accepts. A one-off job runs up to 30 days, and a deploy of the worker doesn't stop it.
+- **Load records** from a **PostgreSQL dump (.sql)** exported to a ZIP or S3, over the database's external URL on port 5432, not the pool URL on 6432, with your address on the IP allow list only for the load ([Load your records](https://docs.gadget.dev/guides/moving-to-another-platform/render#load-your-records)).
 - **Move scheduled work:** add the cron services to `render.yaml` and sync in this step. The preflight lists each one as `render/cron-job`.
 - **Before `shopify app deploy`:** the custom domain shows as verified, and `curl -sSf https://app.example.com/healthz` succeeds, which also proves the certificate.
 - **During the switch:** don't edit an environment group. Render redeploys every linked service with auto-deploy on, and each worker gets at most `maxShutdownDelaySeconds` to finish its jobs.

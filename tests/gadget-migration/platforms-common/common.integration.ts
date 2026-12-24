@@ -116,39 +116,6 @@ describe("db-check.sql", { skip: !DATABASE_URL && "set DATABASE_URL to a superus
   });
 });
 
-describe("the one-transaction load script", { skip: (!DATABASE_URL || !PGBOUNCER_URL) && "set DATABASE_URL and PGBOUNCER_URL" }, () => {
-  let dir: string;
-  let pooled: string;
-  before(() => {
-    const direct = createDatabase("common_it_load");
-    psql(direct, ["-qc", "create table widget (id bigint primary key, name text, created_at timestamptz, updated_at timestamptz)"]);
-    pooled = urlFor(PGBOUNCER_URL!, "common_it_load");
-    dir = mkdtempSync(join(tmpdir(), "common-load-"));
-    writeFileSync(join(dir, "load.sql"), block("common.md", "scripts/load-widgets-pooled.sql"));
-    const lines = [];
-    for (let i = 1; i <= 2000; i++) lines.push(JSON.stringify({ id: String(i), name: i === 5 ? 'Blue "widget"\ttab \\ slash' : `w${i}`, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-02T00:00:00Z" }));
-    // a restarted export writes its last page twice
-    lines.push(lines[1999].replace("w2000", "w2000 newer").replace("2026-01-02", "2026-01-03"));
-    writeFileSync(join(dir, "widget.ndjson"), lines.join("\n") + "\n");
-  });
-  after(() => rmSync(dir, { recursive: true, force: true }));
-
-  it("loads through PgBouncer in transaction mode, twice", () => {
-    for (let run = 0; run < 2; run++) {
-      const result = psql(pooled, ["-1", "-f", "load.sql"], { cwd: dir });
-      assert.equal(result.status, 0, result.stderr);
-    }
-    const check = psql(pooled, ["-tAc", "select count(*), (select name from widget where id = 5), (select name from widget where id = 2000) from widget"]);
-    assert.equal(check.stdout.trim(), '2000|Blue "widget"\ttab \\ slash|w2000 newer');
-  });
-
-  it("fails without psql -1", () => {
-    const result = psql(pooled, ["-f", "load.sql"], { cwd: dir });
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /relation "widget_import" does not exist/);
-  });
-});
-
 describe("the pooler check", { skip: (!DATABASE_URL || !PGBOUNCER_URL || !PGBOUNCER_NO_PREPARED_URL) && "set DATABASE_URL, PGBOUNCER_URL, and PGBOUNCER_NO_PREPARED_URL" }, () => {
   let file: string;
   before(() => {

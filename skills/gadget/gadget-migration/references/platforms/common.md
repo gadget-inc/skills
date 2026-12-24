@@ -64,8 +64,6 @@ Three checks need the host itself:
 | `type "datetime" does not exist` during `prisma migrate deploy` | Shopify's template ships a SQLite migration (`"expires" DATETIME`) | Delete `prisma/migrations`, run `prisma migrate dev --name init` against a local Postgres, commit ([Install and authenticate merchants](https://docs.gadget.dev/guides/moving-to-another-platform#install-and-authenticate-merchants)) |
 | `@prisma/client did not initialize yet` | The image starts with `npm run start` instead of the template's `docker-start`, so nothing runs `prisma generate` after the schema is copied in | `RUN npx prisma generate` after `COPY . .` in the Dockerfile |
 | `prepared statement "s0" already exists`, or `prepared statement "s15" does not exist` | A pooler in transaction mode that doesn't keep prepared statements | Add `pgbouncer=true` to a Prisma URL, or turn prepared statements off in your client. See [Prepared statements through a pooler](#prepared-statements-through-a-pooler) |
-| `relation "widget_import" already exists` on the second run of the load script | The first run went through a pooler in transaction mode, which kept its temporary table on a server connection | Load over the direct URL ([Load your records](https://docs.gadget.dev/guides/moving-to-another-platform#load-your-records)), or use [the one-transaction script](#load-records-through-any-pooler) |
-| `relation "widget_import" does not exist` | The one-transaction load script ran without `psql -1`, or the plain script's statements landed on different connections in a pooler | Run it with `psql -1` |
 | `Error: P3009` and `migrate found failed migrations in the target database`, naming `20240530213853_create_session_table` | The first deploy ran the template's SQLite migration and Prisma recorded it as failed, so the fixed migrations won't apply | `npx prisma migrate resolve --rolled-back 20240530213853_create_session_table` against that database, then deploy again ([Install and authenticate merchants](https://docs.gadget.dev/guides/moving-to-another-platform#install-and-authenticate-merchants)) |
 | `Error: P3019` and `does not match the one specified in the migration_lock.toml` | `prisma/migrations/migration_lock.toml` still says `sqlite` | Delete `prisma/migrations` and start a Postgres migration history with `prisma migrate dev --name init` |
 | `remaining connection slots are reserved for roles with the SUPERUSER attribute`, or `sorry, too many clients already` | Instances times pool size is over the limit | Smaller pools, a cap on instances, or the host's pooler |
@@ -171,38 +169,6 @@ The worker's handler only runs if the signal reaches Node, so start the worker w
 
 Then start the worker with `node build/worker.js`. `--packages=external` loads the dependencies from `node_modules` at runtime.
 
-### Load records through any pooler
-
-The main guide's load script needs one connection for its whole run. When the only URL you can reach goes through a pooler in transaction mode, as on Cloud SQL with Managed Connection Pooling, run it as one transaction, so every statement stays on one server connection and the temporary table is dropped at the end:
-
-```sql
--- in scripts/load-widgets-pooled.sql
--- run with: psql -1 "$DATABASE_URL" -f scripts/load-widgets-pooled.sql
--- -1 runs the file as one transaction. Without it, the table is dropped as soon as it's created.
--- a run of the plain script through the pooler can leave its table on the server connection
-drop table if exists pg_temp.widget_import;
-create temp table widget_import (record jsonb) on commit drop;
-
-\copy widget_import (record) from 'widget.ndjson' with (format csv, quote e'\x01', delimiter e'\x02')
-
-insert into widget (id, name, created_at, updated_at)
-select distinct on ((record->>'id')::bigint)
-  (record->>'id')::bigint,
-  record->>'name',
-  (record->>'createdAt')::timestamptz,
-  (record->>'updatedAt')::timestamptz
-from widget_import
-order by (record->>'id')::bigint, (record->>'updatedAt')::timestamptz desc
-on conflict (id) do update
-  set name = excluded.name,
-      updated_at = excluded.updated_at
-  where widget.updated_at < excluded.updated_at;
-```
-
-One transaction holds its locks and its write-ahead log until the end, so load a 2.4-million-record model this way only when no direct URL exists.
-
-Loading the catch-up export with it needs the same two guards as the main guide's script in [Load your records](https://docs.gadget.dev/guides/moving-to-another-platform#load-your-records): the new app moves `updated_at` on every update, and a `deleted_widget` filter after `from widget_import` stops the load from inserting rows the new app deleted.
-
 ### Prepared statements through a pooler
 
 Whether your client works through a transaction-mode pooler depends on the client and the pooler's version, so try it before the switch. This script runs the same query from 20 concurrent callers through the URL you give it. A pooler that mixes up prepared statements fails it with `prepared statement "s0" already exists` or `prepared statement "s0" does not exist`:
@@ -238,7 +204,6 @@ The order in [cutover.md](../cutover.md) holds on every host. Three steps go wro
 Run on Postgres 18.6, PgBouncer 1.25.2 in transaction mode, Valkey 8, Prisma 6.19.3, BullMQ 6.7.3, and Shopify's React Router template as of October 2026:
 
 - `db-check.sql`, as a superuser, as a role without a policy, through PgBouncer, and with pgvector moved to an `extensions` schema.
-- The one-transaction load script, twice through PgBouncer, and its `does not exist` failure without `-1`. The plain script's second run failed with `already exists` on the same pooler.
 - The pooler check against PgBouncer with and without prepared statements, and with `pgbouncer=true`.
 - The three Prisma errors: `type "datetime" does not exist`, then `P3009` until `prisma migrate resolve`, and `P3019`.
 - The worker, built with the `build:worker` script into the template's Docker image: a running job finished and the container exited 0 two seconds after `SIGTERM`. The template's web server with the `entry.server.tsx` handler exited 6 seconds after `SIGTERM`, the keep-alive time of the last request, and without it Docker killed it at its 30-second stop timeout.

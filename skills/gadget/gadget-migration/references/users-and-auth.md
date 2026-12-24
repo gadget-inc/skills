@@ -15,7 +15,7 @@ This applies to apps with their own users, such as web apps that use Gadget's em
 
 ## Export users with their password hashes
 
-Use the Internal API export from [data-export.md](data-export.md) on the `user` model. Each password comes back as:
+Data export leaves password fields out, so export the `user` model with the Internal API script from [data-export.md](data-export.md#export-with-the-internal-api). Each password comes back as:
 
 ```json
 { "id": "42", "email": "jane@example.com", "emailVerified": true, "password": { "hash": "$2b$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy" } }
@@ -188,7 +188,7 @@ Gadget's default `user` model has these fields:
 | `emailVerified` | Carry it across, or every user gets a verification email on the new platform |
 | `password` | Import the hash as above |
 | `googleProfileId`, `googleImageUrl` | Keep for Google sign-in matching and avatars |
-| `profilePicture` | A file. Download it during the export, because its URL expires ([data-export.md](data-export.md)) |
+| `profilePicture` | A file. Export it with Data export's uploaded files ([data-export.md](data-export.md#uploaded-files)) |
 | `lastSignedIn` | Copy if you report on it |
 | `roles` | Role names, such as `["signed-in"]`. Keep them in a `text[]` column if your code checks them |
 | `emailVerificationToken`, `emailVerificationTokenExpiration`, `resetPasswordToken`, `resetPasswordTokenExpiration` | Leave behind. They only work with Gadget's verify and reset actions |
@@ -229,7 +229,7 @@ Backend code that read `session.get("user")` reads the signed-in user from the n
 
 ## Related references
 
-- [data-export.md](data-export.md): the export script
+- [data-export.md](data-export.md): the Internal API script that exports password hashes
 - [shop-tenancy.md](shop-tenancy.md): other roles, which become checks in your routes
 - [frontend.md](frontend.md): replacing `useUser`, `useSession`, and `SignedIn`
 - [non-shopify-apps.md](non-shopify-apps.md): row-level security keyed on users and teams instead of stores

@@ -96,7 +96,7 @@ describe("inventory.ts on the sample app", () => {
 
   it("lists roles, filters, frontend hooks, and environment variables", () => {
     // the fixture's permissions file is indented with tabs
-    // the CSV export writes role keys, so a key that differs from the name is shown
+    // Data export writes role keys, so a key that differs from the name is shown
     assert.match(output, /Roles: `shopify-app-users` \(key `Role-Shopify-App`\), `unauthenticated`/);
     assert.match(output, /Gelly filter: `accessControl\/filters\/shopify\/widget\.gelly`/);
     assert.match(output, /2 files import the Gadget client/);

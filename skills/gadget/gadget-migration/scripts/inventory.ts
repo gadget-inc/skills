@@ -145,7 +145,7 @@ const NEEDS_CARE: Record<string, string> = {
   encryptedString: "decrypted on read: re-encrypt on the new platform (references/data-export.md)",
   computed: "Gelly: rewrite as a SQL view or query (references/schema-mapping.md)",
   vector: "pgvector column: check dimensions and indexes (references/schema-mapping.md)",
-  roleList: "the Internal API returns role names, the CSV export role keys (references/data-export.md)",
+  roleList: "Data export writes role keys, the Internal API role names (references/data-export.md)",
   richText: "exported as `{ markdown }`: store the markdown string (references/schema-mapping.md)",
   money: "deprecated type, exported as `{ amount, currency }` (references/schema-mapping.md)",
   recordState: "deprecated type, exported as a state name or a nested object (references/schema-mapping.md)",
@@ -212,7 +212,7 @@ for (const file of schemaFiles) {
     if (NEEDS_CARE[field.type]) careLines.push(`\`${model}.${name}\` (${field.type}): ${NEEDS_CARE[field.type]}`);
     if (field.type === "file") {
       const urls = field.allowPublicAccess ? "these URLs are public, so replace any you stored elsewhere" : "private URLs expire after 3 hours";
-      careLines.push(`\`${model}.${name}\` (file): download each file from its URL; ${urls} (references/data-export.md)`);
+      careLines.push(`\`${model}.${name}\` (file): export the files with Data export's uploaded files; ${urls} (references/data-export.md)`);
     }
     if (field.type === "belongsTo") relationshipLines.push(`\`${model}.${name}\` belongs to \`${field.parent?.model}\``);
     if (field.type === "hasManyThrough") relationshipLines.push(`\`${model}.${name}\` has many \`${field.sibling?.model}\` through \`${field.join?.model}\``);
@@ -384,7 +384,7 @@ if (permissionsFile) {
   let roleLine: string;
   try {
     const roles = Object.entries<any>((await loadExport(permissionsFile, "permissions")).roles ?? {});
-    // the data editor's CSV export writes each role's key, which is its storageKey in this file
+    // Data export writes each role's key, which is its storageKey in this file
     const describe = ([name, role]: [string, any]) => (role?.storageKey && role.storageKey !== name ? `\`${name}\` (key \`${role.storageKey}\`)` : `\`${name}\``);
     roleLine = `Roles: ${roles.map(describe).join(", ") || "none found"}`;
   } catch (error) {
