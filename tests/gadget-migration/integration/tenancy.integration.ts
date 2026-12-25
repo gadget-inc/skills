@@ -243,7 +243,11 @@ describe("shop-tenancy.md", { skip }, () => {
 
   it("shopScoped (Option B) filters reads and changes 0 rows for another store's record", async () => {
     const { PrismaClient } = await import("@prisma/client");
-    const prisma = new PrismaClient({ datasourceUrl: appUrl.replace("app_user:change-me@", `${new URL(DATABASE_URL!).username}@`) }); // superuser: no policy helps here
+    // superuser: no policy helps here
+    const superuser = new URL(appUrl);
+    superuser.username = new URL(DATABASE_URL!).username;
+    superuser.password = new URL(DATABASE_URL!).password;
+    const prisma = new PrismaClient({ datasourceUrl: superuser.toString() });
     try {
       const { shopScoped } = await importBlock(sql("shop-tenancy.md", "app/db/shopScoped.server.ts"));
       const scoped = shopScoped(prisma, 1n);

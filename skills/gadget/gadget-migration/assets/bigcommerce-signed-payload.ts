@@ -56,8 +56,8 @@ export async function verifyBigCommerceSignedPayload(
   if (header.alg !== "HS256") return null;
 
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(clientSecret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
-  // crypto.subtle.verify compares in constant time
-  const genuine = await crypto.subtle.verify("HMAC", key, signature, new TextEncoder().encode(`${encodedHeader}.${encodedPayload}`));
+  // crypto.subtle.verify compares in constant time. The copy is ArrayBuffer-backed, which TypeScript 5.9 requires here
+  const genuine = await crypto.subtle.verify("HMAC", key, new Uint8Array(signature), new TextEncoder().encode(`${encodedHeader}.${encodedPayload}`));
   if (!genuine) return null;
 
   const seconds = Math.floor(now / 1000);

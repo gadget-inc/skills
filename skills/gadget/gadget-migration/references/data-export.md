@@ -215,7 +215,7 @@ Select **Uploaded files attached to records** in a ZIP or S3 export, and keep `i
 
 ## Shopify models
 
-Don't export the data in Shopify models. Backfill it from Shopify instead ([shopify-sync.md](shopify-sync.md)), and in Data export select only `id` and the fields your app added, such as a `reviewed` flag on `shopifyOrder`. Join them back on the Shopify id after the backfill. Fields connected to a Shopify metafield are Shopify's data too, so the backfill covers them: read the metafields with the resource. The inventory script lists both kinds.
+Don't export the data in Shopify models. Backfill it from Shopify instead ([shopify-sync.md](shopify-sync.md)), and in Data export select only `id` and the fields your app added, such as a `reviewed` flag on `shopifyOrder`. Join them back on the Shopify id after the backfill. Fields connected to a Shopify metafield are Shopify's data too, so the backfill covers them: read the metafields with the resource. The inventory script lists both kinds. Without the `read_all_orders` scope the backfill returns only the last 60 days of orders, so export every field of order models instead.
 
 Three models are not Shopify's data, so Shopify can't give them back:
 

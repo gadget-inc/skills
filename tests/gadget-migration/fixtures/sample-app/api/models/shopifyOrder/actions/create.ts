@@ -14,6 +14,8 @@ export const onSuccess: ActionOnSuccess = async ({ record, api }) => {
     { orderId: record.id },
     { queue: { name: `external-${record.shopId}`, maxConcurrency: 2 }, retries: 3, id: `order-${record.id}` }
   );
+  // an `id` in the params is not the job option
+  await api.enqueue(api.notifyExternalSystem, { id: record.id, note: "a, b" });
 };
 
 export const options: ActionOptions = {

@@ -188,8 +188,9 @@ async function verifyHmac(secrets: Secrets, signature: Uint8Array, message: Uint
   // an empty secret (an unset environment variable) fails the check instead of throwing a 500
   for (const secret of (typeof secrets === "string" ? [secrets] : secrets).filter(Boolean)) {
     const key = await crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
-    // crypto.subtle.verify compares in constant time, so the check leaks no timing information
-    if (await crypto.subtle.verify("HMAC", key, signature, message)) return true;
+    // crypto.subtle.verify compares in constant time, so the check leaks no timing information.
+    // The copies are ArrayBuffer-backed, which TypeScript 5.9 requires here
+    if (await crypto.subtle.verify("HMAC", key, new Uint8Array(signature), new Uint8Array(message))) return true;
   }
   return false;
 }

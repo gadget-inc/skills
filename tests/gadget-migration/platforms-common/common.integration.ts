@@ -44,6 +44,20 @@ describe("common.md typechecks", () => {
   });
 });
 
+// SKILL.md says to copy these unchanged, so they must compile as they are, with Node's types and with only the DOM's
+describe("assets typecheck", () => {
+  it("compiles assets/*.ts", () => {
+    const dir = mkdtempSync(join(tmpdir(), "gadget-assets-"));
+    try {
+      for (const name of ["shopify-signatures.ts", "bigcommerce-signed-payload.ts"]) writeFileSync(join(dir, name), readFileSync(join(skillDir, "assets", name)));
+      typecheck(here, [dir], { types: ["node"], lib: ["ES2023"] });
+      typecheck(here, [dir], { types: [], lib: ["ES2023", "DOM", "DOM.Iterable"] });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("db-check.sql", { skip: !DATABASE_URL && "set DATABASE_URL to a superuser connection" }, () => {
   let url: string;
   before(() => {

@@ -1,6 +1,9 @@
 // Run with: node --test "tests/**/*.test.ts"
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 
@@ -36,8 +39,21 @@ describe("inventory.ts on the sample app", () => {
   });
 
   it("separates what to export from what Shopify can backfill", () => {
+    // without read_all_orders a backfill misses orders older than 60 days, so every field is exported
+    assert.match(output, /\| `shopifyOrder` \| `shopify_order` \| Shopify \| 1 boolean \| export every field: without `read_all_orders`, a backfill from Shopify returns only the last 60 days of orders/);
+    // with read_all_orders the backfill has every order, so only the field the app added is exported
+    const withScope = mkdtempSync(join(tmpdir(), "inventory-"));
+    let scoped: string;
+    try {
+      cpSync(app, withScope, { recursive: true });
+      const toml = join(withScope, "shopify.app.toml");
+      writeFileSync(toml, readFileSync(toml, "utf8").replace('scopes = "read_orders,', 'scopes = "read_all_orders,read_orders,'));
+      scoped = execFileSync(process.execPath, [script, withScope], { encoding: "utf8" });
+    } finally {
+      rmSync(withScope, { recursive: true, force: true });
+    }
+    assert.match(scoped, /\| `shopifyOrder` \| `shopify_order` \| Shopify \| 1 boolean \| backfill the 4 Shopify fields from Shopify; export only `reviewed`, with `id` \|/);
     // only the field the app added is exported; the metafield field comes back with the backfill
-    assert.match(output, /\| `shopifyOrder` \| `shopify_order` \| Shopify \| 1 boolean \| backfill the 4 Shopify fields from Shopify; export only `reviewed`, with `id` \|/);
     assert.match(output, /\| `shopifyProduct` \| `shopify_product` \| Shopify \| [^|]+ \| backfill the 3 Shopify fields and 1 metafield field from Shopify; export only `featured`, with `id` \|/);
     assert.match(output, /`shopifyProduct\.careGuide` holds the Shopify metafield `custom\.care_guide`: backfill it from Shopify/);
     // records Shopify can't give back are not marked for backfill
@@ -68,6 +84,7 @@ describe("inventory.ts on the sample app", () => {
   it("finds triggers, background jobs, and schedules in actions", () => {
     assert.match(output, /`models\/shopifyOrder\/actions\/create` \| not callable from the API; webhooks: orders\/create; checks record\.changed; shop tenancy check; has onSuccess \|/);
     assert.match(output, /enqueues `api\.notifyExternalSystem` with `queue`, `maxConcurrency`, `retries`, `id`/);
+    assert.match(output, /enqueues `api\.notifyExternalSystem` with default options/);
     assert.match(output, /`actions\/pruneAuditLogs`: `\[\{ every: "day", at: "02:00 UTC" \}\]`/);
     assert.match(output, /`actions\/pruneAuditLogs` \| not callable from the API; scheduled; timeoutMS 900000; calls Shopify \|/);
   });

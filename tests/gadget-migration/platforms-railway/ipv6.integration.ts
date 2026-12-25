@@ -16,7 +16,8 @@ describe("a private name with only an IPv6 address", { skip }, () => {
       const lookup = (family) => new Promise((resolve) => dns.lookup("redis.railway.internal", { family }, (error, address) => resolve(error ? error.message : address)));
       Promise.all([lookup(4), lookup(0)]).then((results) => console.log(JSON.stringify(results)));
     `;
-    const output = docker("run", "--rm", "--add-host", "redis.railway.internal:fd12:3456::7", "node:22-slim", "node", "-e", script);
+    // hosts: files keeps the lookup off the machine's DNS server, whose answer for an unknown name varies
+    const output = docker("run", "--rm", "--add-host", "redis.railway.internal:fd12:3456::7", "node:22-slim", "sh", "-c", 'sed -i "s/^hosts:.*/hosts: files/" /etc/nsswitch.conf && node -e "$0"', script);
     assert.deepEqual(JSON.parse(output), ["getaddrinfo ENOTFOUND redis.railway.internal", "fd12:3456::7"]);
   });
 });

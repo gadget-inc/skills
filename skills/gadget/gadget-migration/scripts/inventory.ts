@@ -63,6 +63,27 @@ function balanced(text: string, open: number): string {
   return text.slice(open);
 }
 
+// Splits the balanced "(...)" text of a call into its top-level arguments.
+function callArguments(call: string): string[] {
+  const args: string[] = [];
+  let start = 1;
+  for (let i = 1; i < call.length - 1; i++) {
+    const char = call[i];
+    if (char === '"' || char === "'" || char === "`") {
+      for (i++; i < call.length && call[i] !== char; i++) if (call[i] === "\\") i++;
+    } else if (char === "/" && (call[i + 1] === "/" || call[i + 1] === "*")) {
+      const line = call[i + 1] === "/";
+      const end = call.indexOf(line ? "\n" : "*/", i + 2);
+      i = end === -1 ? call.length : line ? end : end + 1;
+    } else if (char === "(" || char === "{" || char === "[") i += balanced(call, i).length - 1;
+    else if (char === ",") {
+      args.push(call.slice(start, i));
+      start = i + 1;
+    }
+  }
+  return [...args, call.slice(start, -1)].map((arg) => arg.trim()).filter(Boolean);
+}
+
 function objectAfter(text: string, pattern: RegExp): string | null {
   const match = pattern.exec(text);
   if (!match) return null;
@@ -91,6 +112,9 @@ const list = (items: string[]) => (items.length ? items.map((item) => `- ${item}
 const settingsFile = files.find((file) => /^settings\.gadget\.(ts|js)$/.test(file));
 const settings = settingsFile ? await read(settingsFile) : "";
 const tomlFiles = files.filter((file) => /^shopify\.app(\.[\w-]+)?\.toml$/.test(file));
+const readsAllOrders = /\bread_all_orders\b/.test(settings + (await Promise.all(tomlFiles.map(read))).join("\n"));
+// Shopify models whose records hang off an order: a backfill without read_all_orders misses the older ones
+const ORDER_MODEL = /^shopify(Order|Fulfillment(?!Service)|Refund|Return|Reverse)/;
 
 say(`# Migration inventory`);
 say();
@@ -202,6 +226,7 @@ for (const file of schemaFiles) {
   const isSession = baseName === "session";
   const isGadgetManaged = fromConnection && baseName in GADGET_MANAGED;
   if (fromConnection) shopifyModels.add(model);
+  const exportOrders = fromConnection && ORDER_MODEL.test(baseName) && !readsAllOrders;
   const counts = new Map<string, number>();
   const toExport: string[] = [];
   const metafields: string[] = [];
@@ -221,7 +246,7 @@ for (const file of schemaFiles) {
     if (field.type === "dateTime" && field.includeTime === false) careLines.push(`\`${model}.${name}\` (dateTime without a time): use \`date\``);
     if (field.shopifyMetafield) {
       const { namespace, key } = field.shopifyMetafield;
-      careLines.push(`\`${model}.${name}\` holds the Shopify metafield \`${namespace ?? "?"}.${key ?? "?"}\`: backfill it from Shopify instead of exporting it (references/shopify-sync.md)`);
+      careLines.push(`\`${model}.${name}\` holds the Shopify metafield \`${namespace ?? "?"}.${key ?? "?"}\`: ${exportOrders ? "export it with the rest of the order" : "backfill it from Shopify instead of exporting it"} (references/shopify-sync.md)`);
     }
     const unique = field.validations?.unique;
     if (unique) {
@@ -245,6 +270,9 @@ for (const file of schemaFiles) {
     const backfill = `backfill the ${shopifyFields.length} Shopify fields${metafields.length ? ` and ${metafields.length} metafield field${metafields.length === 1 ? "" : "s"}` : ""} from Shopify`;
     notes = toExport.length ? `${backfill}; export only ${toExport.map((name) => `\`${name}\``).join(", ")}, with \`id\`` : `${backfill}; nothing to export`;
     if (baseName === "shopifyShop") notes += ". Its access tokens move separately (references/shopify-tokens.md)";
+    if (exportOrders) {
+      notes = "export every field: without `read_all_orders`, a backfill from Shopify returns only the last 60 days of orders (references/shopify-sync.md)";
+    }
   }
   say(`| \`${model}\` | \`${tableName(model)}\` | ${kind} | ${summary || "none"} | ${notes} |`);
 }
@@ -328,7 +356,9 @@ for (const file of actionFiles) {
   while (index !== -1) {
     const call = balanced(text, index + "api.enqueue".length).replace(/\s+/g, " ");
     const target = call.match(/^\(\s*([\w.]+)/)?.[1] ?? "?";
-    const found = ["queue", "maxConcurrency", "retries", "priority", "startAt", "id", "onDuplicateID"].filter((key) => new RegExp(`\\b${key}\\s*:`).test(call));
+    // options are the third argument: an `id` in the params is the record's, not the job's
+    const options = callArguments(balanced(text, index + "api.enqueue".length))[2] ?? "";
+    const found = ["queue", "maxConcurrency", "retries", "priority", "startAt", "id", "onDuplicateID"].filter((key) => new RegExp(`\\b${key}\\s*:`).test(options));
     enqueueLines.push(`\`${name}\` enqueues \`${target}\`${found.length ? ` with ${found.map((key) => `\`${key}\``).join(", ")}` : " with default options"}`);
     index = text.indexOf("api.enqueue(", index + 1);
   }
