@@ -44,7 +44,7 @@ One allowlist policy holds IP addresses and ranges as well as networks (ASNs). S
 2. In the Dev Dashboard, open the app, click **Settings**, and create or open its policy from the **IP allowlist** card.
    - **The host gives you fixed outbound addresses**, such as a NAT gateway's or a static egress IP: add them as addresses, including any IPv6 address the host calls Shopify from. You don't need their ASN. An address only your app uses lets only your servers use a stolen token, where an ASN such as Amazon's `16509` lets every customer on that network use it.
    - **It doesn't:** look the address up in a public ASN registry, such as `whois -h whois.cymru.com " -v <address>"`, and add that ASN and the country the host runs in. Don't assume the network from the host's name: a host that runs on another cloud calls from that cloud's network. The country list narrows only the ASNs, never the addresses.
-3. Test the policy against recent traffic with **Last 30 days** as the window, so it shows Gadget's traffic passing. It can't show the new host until the new host has called Shopify, so run it again after the backfill starts.
+3. Click **Test policy** and choose **Last 30 days**, so it shows Gadget's traffic passing. It can't show the new host until the new host has called Shopify, so run it again after the backfill starts.
 
 A policy allows up to 250 addresses or ranges and 10 ASNs, and each ASN rule up to 10 countries. Google Cloud Run in the United States is already covered by `396982`.
 
@@ -138,7 +138,7 @@ Traffic tied to those URLs can be staged too, but only by building a forwarding 
 
 The token rule decides the order for each store: a merchant request that the forwarder passes to Gadget can make Gadget run a token exchange, which retires tokens the new app holds. So flip a store's column first, then move its tokens, and never forward a request for a store after its flip. This costs a forwarder that must stay up for the whole move, and two apps to watch for as long as it lasts. Forwarding wasn't run end to end for this skill.
 
-A staged move also has to split the work no request starts. Mark each moved store on its `shopifyShop` record, and have Gadget's scheduled actions, the off switch, and the new cron jobs check that mark for each store. Export each store's records after its switch with the Internal API script filtered to that store, because Data export has no row filter, and size the id gap from [schema-mapping.md](schema-mapping.md#move-sequences-after-loading) for every record Gadget creates until the last store moves, which over a few weeks can pass 1,000,000 ([Move one store at a time](https://docs.gadget.dev/guides/moving-to-another-platform#move-one-store-at-a-time)). Records that belong to no store, such as app-wide settings, need one app that writes them for the whole move.
+A staged move also has to split the work no request starts. Mark each moved store on its `shopifyShop` record, and have Gadget's scheduled actions, the off switch, and the new cron jobs check that mark for each store. Export each store's records after its switch with the Internal API script filtered to that store, because Data export has no row filter. That output shows no deletes, so delete the store's missing rows against a later Data export that selects only `id`. Size the id gap from [schema-mapping.md](schema-mapping.md#move-sequences-after-loading) for every record Gadget creates until the last store moves, which over a few weeks can pass 1,000,000 ([Move one store at a time](https://docs.gadget.dev/guides/moving-to-another-platform#move-one-store-at-a-time)). Records that belong to no store, such as app-wide settings, need one app that writes them for the whole move.
 
 Only one app may hold a store's tokens at any time, staged or not.
 
@@ -158,6 +158,6 @@ Only one app may hold a store's tokens at any time, staged or not.
 - [external-api-clients.md](external-api-clients.md): callers outside the app that also need the new URL
 - [bigcommerce.md](bigcommerce.md) and [non-shopify-apps.md](non-shopify-apps.md): cutting over an app without Shopify
 - [shopify-sync.md](shopify-sync.md): the backfill and reconciliation in steps 2 and 8
-- [data-export.md](data-export.md): the export, the catch-up export, and id sequences
+- [data-export.md](data-export.md): the first and final Data export, the Internal API catch-up, and the load
 - [background-jobs.md](background-jobs.md): moving queued and scheduled work
 - [users-and-auth.md](users-and-auth.md): sign-in for web apps

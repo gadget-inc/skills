@@ -28,7 +28,7 @@ grant create on database my_app to gadget_export;
 grant gadget_export to postgres;
 ```
 
-Give Data export a connection string such as `postgresql://gadget_export:<password>@db.example.com/my_app?sslmode=require`, with a public hostname and no options other than `sslmode` and `channel_binding`. Gadget verifies the certificate and hostname. For a private CA, paste its PEM under **Custom TLS certificate authority**. If the database requires channel binding, or can't accept Gadget's connection without loosening its network rules, use a ZIP or S3.
+Give Data export a connection string such as `postgresql://gadget_export:<password>@db.example.com/my_app?sslmode=require`, with a public hostname and no options other than `sslmode` and `channel_binding`. Gadget verifies the certificate and hostname. For a private CA, paste its PEM under **Custom TLS certificate authority**. Data export refuses `channel_binding=require`, so if the database requires channel binding, or can't accept Gadget's connection without loosening its network rules, use a ZIP or S3.
 
 Click **Test connection**, then **Export to PostgreSQL**. **Recent exports** shows the schema name and row counts when it finishes. Each export creates a new schema, and one ending in `_loading` didn't finish. One export runs at a time per app.
 
@@ -49,7 +49,7 @@ From S3, decompress `data.sql.gz` first. Use another schema, such as `gadget_exp
 
 ### What the export holds
 
-- Tables and columns are named with API identifiers, so quote mixed-case names such as `"createdAt"`. Namespaced models keep their namespace, and `manifest.json` maps names the dump had to shorten. `id` is the primary key when you select it. There are no other constraints or indexes.
+- Tables and columns are named with API identifiers, so quote mixed-case names such as `"createdAt"`. Namespaced models keep their namespace, and `manifest.json` maps names too long for Postgres to the ones the dump used. `id` is the primary key when you select it. There are no other constraints or indexes.
 - Ids, belongsTo fields, and numbers are `numeric` columns, and JSON Lines writes them as strings, to keep their precision. Rich text, files, role assignments, JSON, vectors, and multiple-value enums are `jsonb`.
 - A belongsTo field holds the parent's id under the field's name, such as `shop`. Rich text holds `{ markdown }`. Role assignments hold role keys, the `storageKey` of each role in `accessControl/permissions.gadget.ts`, such as `Role-Shopify-App` for `shopify-app-users`, so map them to the names your new code checks. File fields hold `fileName`, `mimeType`, and `byteSize`, plus the file's `path` in the export when it includes uploaded files.
 - Password fields, computed fields, and hasMany, hasOne, and hasManyThrough fields are left out. Export the join model of a hasManyThrough like any other model.
@@ -228,6 +228,7 @@ Three models are not Shopify's data, so Shopify can't give them back:
 - **Exporting from development.** Development environments usually hold test data. Use production.
 - **Leaving `id` out of a model's fields.** Every BelongsTo that points at the record breaks.
 - **Loading the `_loading` schema.** That export didn't finish.
+- **Changing models during an export.** A schema change fails it, so export again without changing models or fields. For a read timeout, export fewer models at a time. A failed PostgreSQL export is usually the hostname, credentials, CA, or permission to create schemas on the writable primary.
 - **Loading with plain inserts.** The final load and a restarted Internal API export both repeat rows. Upsert on `id`.
 - **Treating the first export as final.** Records changed during it are stale or missing. Export again after writes stop.
 - **Deleting against a partial id list.** A changes-only catch-up, or an export that stopped partway, lists live records as missing, and the delete removes them.

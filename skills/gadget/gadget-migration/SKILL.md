@@ -77,7 +77,7 @@ Use these when the inventory lists the feature:
 
 Plan around these. They are true today and may change:
 
-- **No direct database access.** Records leave through **Settings** > **Data export**, which copies the models and fields you choose, and uploaded files, to your Postgres, a ZIP, or S3-compatible storage. It has no row filters and leaves out password hashes, so for those, and for a changes-only catch-up, use the Internal API script in [references/data-export.md](references/data-export.md).
+- **No direct database access.** Records leave through **Settings** > **Data export**, which copies the models and fields you choose to your Postgres, a ZIP, or S3-compatible storage, and uploaded files to a ZIP or S3. It has no row filters and leaves out password hashes, so for those, and for a changes-only catch-up, use the Internal API script in [references/data-export.md](references/data-export.md).
 - **No one-step token handoff.** You read each store's tokens through the Internal API and clear Gadget's refresh token yourself, in the order [references/shopify-tokens.md](references/shopify-tokens.md) gives. Public apps can use application-only access tokens for background work instead, which retire nothing Gadget holds.
 - **No secret values.** `ggt var get` reads non-secret environment variables only. Get secret values from the service that issued them. `ggt var list` prints every name, secrets included, so compare it with the names on the new host before the switch.
 - **No sessions.** Every signed-in user of a web app signs in again. Password hashes do move: they are standard bcrypt ([references/users-and-auth.md](references/users-and-auth.md)).

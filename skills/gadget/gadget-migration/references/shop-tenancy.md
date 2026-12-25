@@ -183,7 +183,7 @@ This is simpler to set up, but a single query that skips the helper exposes ever
 - **`signed-in` and custom roles** in web apps become checks in your routes against the signed-in user from your new sign-in provider.
 - **The `unauthenticated` role.** Anything it could read or run on Gadget was public. List those grants from `accessControl/permissions.gadget.ts` and decide on purpose which of the new routes need no sign-in.
 - **Gelly filters other than the shop filter** (for example `where userId == $user.id`) become either more RLS policies keyed on another setting, such as `app.user_id`, or `where` clauses in the helper.
-- **Role assignments on users** (`roles` fields) export as role names from the Internal API, such as `signed-in`. Store them in a `text[]` column and check them in code.
+- **Role assignments on users** (`roles` fields) export as role keys from Data export, each role's `storageKey` in `accessControl/permissions.gadget.ts`, and as role names, such as `signed-in`, from the Internal API. Store names in a `text[]` column and check them in code.
 - **API keys.** Each Gadget API key carried roles. Calls that used one, from another service or a script, need a new credential and the same checks on the new routes.
 
 ## Common pitfalls

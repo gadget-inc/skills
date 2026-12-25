@@ -20,7 +20,7 @@ Gadget requests expiring offline tokens for apps on Shopify API version 2026-04 
 - A replaced access token keeps working until its own hour ends.
 - A refresh token that can't be used gets `401` with `{"error": "invalid_request"}` and the description `This request requires an active refresh_token`. That is final: the app can't call Shopify for that store until the merchant opens it again.
 
-Shopify blocks public apps that still use non-expiring tokens from new installs, and removes them from the App Store, from 1 January 2027. Existing installs keep working until 1 April 2027, when Admin API requests with those tokens start getting `403`.
+Shopify blocks public apps that still use non-expiring tokens from new installs, and removes them from the App Store, from 1 January 2027. Existing installs keep working.
 
 ## Why moving tokens breaks apps
 

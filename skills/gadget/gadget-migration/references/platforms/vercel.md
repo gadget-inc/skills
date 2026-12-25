@@ -24,7 +24,7 @@ node path/to/skills/gadget-migration/scripts/preflight.ts path/to/new-app --plat
 | `vercel/inngest-max-duration` | The route Inngest calls without a `maxDuration`, so every step stops at 300 seconds | |
 | `vercel/webhook-waituntil` | A webhook route that hands its work to `waitUntil`, which never retries | |
 | `vercel/pg-pool` | A `pg` pool not registered with `attachDatabasePool` | |
-| `vercel/multipart-upload` | File uploads parsed on the server, which stop at 4.5MB | |
+| `vercel/multipart-upload` | File uploads parsed on the server, which stop at 4.5MB by default | |
 | `vercel/deployment-url` | A deployment URL, with a 9-character hash before the team slug as in `my-app-4f9c2a1bc-my-team.vercel.app`, or a `-git-` branch URL, in a `shopify.app*.toml`. A production alias such as `my-app-studio42.vercel.app` passes | |
 | `vercel/preview-database` | A build script that runs migrations, which preview builds run too | `vercel env ls`: no `DATABASE_URL` or `DATABASE_URL_UNPOOLED` row may list Production and Preview together |
 | `vercel/deployment-protection` | Standard Protection on the staging domain | `curl -s -o /dev/null -w "%{http_code}\n" https://staging.example.com/auth/login` prints the app's `200`, not `401` |
@@ -120,6 +120,7 @@ Run through PgBouncer in transaction mode against Postgres 18: two concurrent ca
 The order in [cutover.md](../cutover.md) and the guide's [Cut over to the new platform](https://docs.gadget.dev/guides/moving-to-another-platform/vercel#cut-over-to-the-new-platform) holds. On Vercel:
 
 - **Schedules start with the deploy that declares them.** A production schedule is active as soon as a production deployment has it, and keeps an enabled or disabled state across deployments. Add `schedules` in the "Move scheduled work" deploy, or deploy it early and run `vercel schedules disable prune-audit-logs`, then `vercel schedules enable prune-audit-logs` at the switch. Custom environments have their own schedules: `vercel schedules list --environment staging`.
+- **Records go straight into Neon,** which takes TLS connections from the internet, through Data export's **PostgreSQL database** destination. Create the export role over `DATABASE_URL_UNPOOLED` and build the export's connection string from the same host and database, without `channel_binding=require`, which Data export refuses. Load over `DATABASE_URL_UNPOOLED` too ([Export your records](https://docs.gadget.dev/guides/moving-to-another-platform/vercel#export-your-records)).
 - **Static IPs before the allowlist.** Turn them on and add the addresses next to Gadget's ASN before **Allow your new host to call Shopify**. Without them, add the ASN and country that `checkip.amazonaws.com` shows from a function instead ([common.md](common.md)).
 - **`shopify.app.toml` names the production domain**, never a deployment URL. `vercel/deployment-url` catches it.
 - **Rollback.** An Instant Rollback moves the domain and that deployment's schedules back, not your migrations. After it, pushes to the production branch stop going live until `vercel promote <deployment-url>`.

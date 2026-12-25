@@ -1,8 +1,9 @@
-// Runs the export script from references/data-export.md against a stand-in for the generated
-// client (fixtures/fake-gadget-client). Run with: node --test "tests/**/*.test.ts"
+// Runs the Internal API export script from references/data-export.md against a stand-in for the
+// generated client (fixtures/fake-gadget-client), and checks that the skill sends records through
+// Settings > Data export first. Run with: node --test "tests/**/*.test.ts"
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
@@ -37,7 +38,7 @@ const range = (from: number, to: number) => Array.from({ length: to - from + 1 }
 
 after(() => workDirs.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
 
-describe("the export script in data-export.md", () => {
+describe("the Internal API export script in data-export.md", () => {
   it("writes every record once, in id order, 250 per request", () => {
     const dir = project();
     const result = run(dir, ["widget"], { FAKE_TOTAL: "600" });
@@ -127,5 +128,25 @@ describe("the export script in data-export.md", () => {
     const result = run(dir, ["wigdet"], { FAKE_TOTAL: "2" });
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /no model named wigdet/);
+  });
+});
+
+describe("the data step", () => {
+  const skillDir = fileURLToPath(new URL("../../skills/gadget/gadget-migration/", import.meta.url));
+  const read = (path: string) => readFileSync(join(skillDir, path), "utf8");
+
+  it("starts with Data export and keeps the Internal API script as the fallback", () => {
+    const reference = read("references/data-export.md");
+    const dataExport = reference.indexOf("## Export with Data export");
+    const internalApi = reference.indexOf("## Export with the Internal API");
+    assert.ok(dataExport > 0 && internalApi > dataExport, "Data export comes before the Internal API script");
+    assert.match(read("SKILL.md"), /Order of work[\s\S]*\*\*Map the schema and export data\*\* with \*\*Settings\*\* > \*\*Data export\*\*/);
+  });
+
+  it("sends no one to the CSV export or says there is no full export", () => {
+    const files = readdirSync(skillDir, { recursive: true, encoding: "utf8" }).filter((file) => /\.(md|ts)$/.test(file));
+    for (const file of files) {
+      assert.doesNotMatch(read(file), /CSV export|no (full|bulk) (database )?(export|file download)/i, file);
+    }
   });
 });

@@ -340,6 +340,8 @@ Load D1 from a ZIP or S3 export in **JSON Lines (.ndjson)**, because Data export
 
 The order in [cutover.md](../cutover.md) and the guide's [Cut over to the new platform](https://docs.gadget.dev/guides/moving-to-another-platform/cloudflare#cut-over-to-the-new-platform) holds. On Cloudflare:
 
+- **Data export reaches Postgres hosts on the internet,** such as Neon and Supabase, through the **PostgreSQL database** destination. Run the load script and index builds over the database's own connection string, not Hyperdrive, which stops a statement after 60 seconds ([Load your records](https://docs.gadget.dev/guides/moving-to-another-platform/cloudflare#load-your-records)).
+- **Uploaded files can go straight to R2:** export to **S3-compatible storage** with `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` as the endpoint, `auto` as the signing region, an R2 API token with **Object Read & Write** on that bucket, and only **Uploaded files attached to records** checked ([Search, files, and other services](https://docs.gadget.dev/guides/moving-to-another-platform/cloudflare#search-files-and-other-services)).
 - **Crons run from the deploy that adds them**, and a new one can take 15 minutes to start. Add `triggers.crons` in the "Move scheduled work" deploy. To stop them, deploy `"crons": []`.
 - **Backfills run as Workflows**, one instance per store, such as `instanceId("backfill", shop)`. Each instance makes 10,000 subrequests by default, and `limits.subrequests` raises it. A backfill from your computer gets `403` once the IP allowlist is enforced.
 - **The allowlist gets ASN `13335` and your countries.** Queue consumers, crons, and Workflows can run in countries placement doesn't cover, so let each kind of job run before you enforce.

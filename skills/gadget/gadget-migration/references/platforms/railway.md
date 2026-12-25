@@ -27,7 +27,7 @@ node path/to/skills/gadget-migration/scripts/preflight.ts path/to/new-app --plat
 | `railway/redis-persistence` | BullMQ with a Redis that isn't the file's `redis()` helper: the dashboard's Redis template writes no append-only file | `railway connect redis`, then `CONFIG GET appendonly` prints `yes` |
 | `railway/ioredis-family` | A Redis connection with no `family`, on ioredis older than 5.8.2 | |
 | `railway/config-apply` | Every `.railway/railway.ts`: an apply deletes resources the file leaves out | `railway config plan --verbose`, then read every destructive line |
-| `railway/config-as-code` | `railway.json` or `railway.toml`, which new services ignore and old ones stop reading on 1 December 2026 | |
+| `railway/config-as-code` | `railway.json` or `railway.toml`, which new services ignore and old ones stop reading on 1 January 2027 | |
 | `railway/bucket-name`, `railway/presign-expiry` | `RAILWAY_BUCKET_NAME` used as the S3 bucket, and `expiresIn` over 7 days | |
 | `railway/smtp` | nodemailer, whose mail fails to send if Railway blocks outbound SMTP for the workspace | Railway's [outbound networking page](https://docs.railway.com/networking/outbound-networking#email-delivery) says which plans allow SMTP |
 | `railway/config-unreadable` | A `.railway/railway.ts` with no `service(...)` calls the script can read | |

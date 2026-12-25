@@ -445,7 +445,7 @@ function configAsCodeFindings(repo: Repo): Finding[] {
       severity: "warning",
       file,
       line: keys.length ? lineOf(text, /deploy/) : undefined,
-      message: `Railway has deprecated ${file}: new services can't use it, and existing services stop reading it on 1 December 2026${keys.length ? `, which drops its deploy settings (${keys.join(", ")})` : ""}.`,
+      message: `Railway has deprecated ${file}: new services can't use it, and existing services stop reading it on 1 January 2027${keys.length ? `, which drops its deploy settings (${keys.join(", ")})` : ""}.`,
       fix: "Move the settings to .railway/railway.ts. On a linked project, railway config migrate --variables=unmanaged --show prints the translated file.",
       docs: `${GUIDE}#describe-your-project-in-one-file`,
     });
