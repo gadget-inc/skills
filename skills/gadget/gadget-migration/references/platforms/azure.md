@@ -67,7 +67,7 @@ It reads `az` commands in shell scripts, CI workflows, and Makefiles, with the v
 
 One resource group per environment, `my-app-staging` and `my-app-production`, each with its own Container Apps environment, Flexible Server, Service Bus namespace, storage account, and Key Vault. The image is the template's Dockerfile with `RUN npx prisma generate` after `COPY . .` and `CMD ["npm", "run", "start"]`. Server, namespace, vault, and storage account names are global across Azure, so the scripts put the environment in each one.
 
-Everything the guide creates for one environment, in its order. The guide's commands are spread over eight sections; here they run once per environment, and again after you store the secrets, because a grant on one secret needs that secret to exist:
+Everything the guide creates for one environment, in its order. The guide spreads its commands over several sections; here they run once per environment, and again after you store the secrets, because a grant on one secret needs that secret to exist:
 
 ```bash
 # in scripts/azure-env.sh
@@ -83,12 +83,17 @@ DB="my-app-${ENV}-db"
 BUS="my-app-${ENV}-bus"
 VAULT="my-app-${ENV}-vault"
 STORAGE="myapp${ENV}files"
-REGISTRY=myappregistry
+REGISTRY=myappregistry # global across Azure, so pick your own, here and in the two scripts below
 ORIGIN="https://app.example.com"
 exists() { "$@" >/dev/null 2>&1; }
 grant() { az role assignment create --assignee-object-id "$1" --assignee-principal-type ServicePrincipal --role "$2" --scope "$3" >/dev/null; }
 
+az extension add --name containerapp --upgrade
 az group create --name "$RG" --location "$LOCATION" >/dev/null
+# every environment pulls from one registry, in a group of its own so that deleting staging keeps it. AcrPull works only in the rbac mode
+az group create --name my-app-shared --location "$LOCATION" >/dev/null
+exists az acr show --name "$REGISTRY" ||
+  az acr create --resource-group my-app-shared --name "$REGISTRY" --sku Basic --role-assignment-mode rbac >/dev/null
 
 # one static outbound address for Shopify's allowlist and the database firewall; an environment's network is fixed when it's created
 exists az network vnet show --resource-group "$RG" --name my-app-vnet ||
@@ -182,7 +187,7 @@ echo "outbound address: $EGRESS_IP. Add it to Shopify's IP allowlist next to Gad
 
 The script grants on each secret by name instead of on the vault, so only `my-app-migrate` can read `migrate-database-url`. Storing a secret needs the Key Vault Secrets Officer role on the vault for whoever runs `az keyvault secret set`. Create `app_user` with SQL as [Rewrite permissions and shop tenancy](https://docs.gadget.dev/guides/moving-to-another-platform/azure#rewrite-permissions-and-shop-tenancy) shows, then store its URL on port 6432 as `database-url`, on port 5432 as `lock-database-url` for the per-store lock, and the `myadmin` URL on port 5432 as `migrate-database-url`.
 
-Every app and job, created once with the same variables and pinned secrets in one list, so a new job can't miss one:
+Every app and job, created once with the same variables and pinned secrets in one list, so a new job can't miss one. The guide's `esbuild` command writes `build/worker.js` and `build/long-job.js`. Replace its `enqueue-prune-audit-logs` entry with `enqueue-scheduled=scripts/enqueue-scheduled.ts`, for the script further down:
 
 ```bash
 # in scripts/azure-apps.sh
@@ -233,7 +238,7 @@ az containerapp create --name my-app-web "${COMMON[@]}" --registry-identity "$AP
 
 # the scale rule reads the queue's length as my-app-scaler; the app's code signs in as my-app, through AZURE_CLIENT_ID
 az containerapp create --name my-app-worker "${COMMON[@]}" --registry-identity "$APP_IDENTITY" --user-assigned "$APP_IDENTITY" "$SCALER_IDENTITY" \
-  --command npm --args run worker --min-replicas 1 --max-replicas 5 \
+  --command node --args build/worker.js --min-replicas 1 --max-replicas 5 \
   --scale-rule-name webhooks-queue --scale-rule-type azure-servicebus \
   --scale-rule-metadata "namespace=my-app-${ENV}-bus" "queueName=webhooks" "messageCount=20" \
   --scale-rule-identity "$SCALER_IDENTITY" \
@@ -245,14 +250,14 @@ az containerapp job create --name my-app-long-jobs "${COMMON[@]}" --registry-ide
   --scale-rule-name long-jobs-queue --scale-rule-type azure-servicebus \
   --scale-rule-metadata "namespace=my-app-${ENV}-bus" "queueName=long-jobs" "messageCount=1" \
   --scale-rule-identity "$SCALER_IDENTITY" \
-  --command npm --args run long-job \
+  --command node --args build/long-job.js \
   --secrets "${SECRETS[@]}" --env-vars "${ENV_VARS[@]}"
 
-# create scheduled jobs in the cutover's Move scheduled work step: each one runs as soon as it exists
+# create scheduled jobs in the cutover's Move tokens step: each one runs as soon as it exists
 if [ "${CREATE_SCHEDULED_JOBS:-0}" = 1 ]; then
   az containerapp job create --name prune-audit-logs "${COMMON[@]}" --registry-identity "$APP_IDENTITY" --mi-user-assigned "$APP_IDENTITY" \
     --trigger-type Schedule --cron-expression "0 2 * * *" --replica-timeout 120 --replica-retry-limit 2 \
-    --command npm --args run enqueue:prune-audit-logs \
+    --command node --args build/enqueue-scheduled.js pruneAuditLogs \
     --secrets "${SECRETS[@]}" --env-vars "${ENV_VARS[@]}"
 fi
 
@@ -298,7 +303,7 @@ done
 # readers before the web app, so every message a new web revision sends has a worker that knows it
 az containerapp update --resource-group "$RG" --name my-app-worker --image "$IMAGE" >/dev/null
 for job in my-app-long-jobs prune-audit-logs; do
-  # prune-audit-logs exists only after the cutover's Move scheduled work step
+  # prune-audit-logs exists only after the cutover's Move tokens step
   if az containerapp job show --resource-group "$RG" --name "$job" >/dev/null 2>&1; then
     az containerapp job update --resource-group "$RG" --name "$job" --image "$IMAGE" >/dev/null
   fi
@@ -382,7 +387,38 @@ await client.close();
 
 For `0 2 * * *`, a run that starts at 00:05 the next day still gets the 02:00 run before it, and for `0 * * * *`, a run at 14:59 gets 14:00. Every attempt of one run sends the same id, so the `scheduled` queue's 1-day window drops the repeats, and the next run gets its own.
 
-Uploads and permanent file links, on top of the guide's [`files.server.ts`](https://docs.gadget.dev/guides/moving-to-another-platform/azure#search-files-and-other-services), which signs URLs with the managed identity. The route signs an upload for the store that asks, the browser sends the file straight to Blob Storage with the header Put Blob requires, and a second route stands in for a public file field's URL, which never expired on Gadget:
+Uploads and permanent file links. The guide's [Search, files, and other services](https://docs.gadget.dev/guides/moving-to-another-platform/azure#search-files-and-other-services) names the role and storage settings this needs. This helper signs URLs with a [user delegation SAS](https://learn.microsoft.com/en-us/rest/api/storageservices/create-user-delegation-sas), which the managed identity creates without an account key:
+
+```typescript
+// in app/services/files.server.ts
+import { DefaultAzureCredential } from "@azure/identity";
+import { BlobSASPermissions, BlobServiceClient, generateBlobSASQueryParameters, SASProtocol } from "@azure/storage-blob";
+
+const account = process.env.STORAGE_ACCOUNT!;
+const credential = new DefaultAzureCredential({ managedIdentityClientId: process.env.AZURE_CLIENT_ID });
+const service = new BlobServiceClient(`https://${account}.blob.core.windows.net`, credential);
+const container = service.getContainerClient("files");
+
+async function signedUrl(key: string, permissions: string, expiresOn: Date) {
+  // allows for clocks that disagree by a few minutes
+  const startsOn = new Date(Date.now() - 5 * 60 * 1000);
+  // a user delegation key lasts at most 7 days
+  const delegationKey = await service.getUserDelegationKey(startsOn, expiresOn);
+  const sas = generateBlobSASQueryParameters(
+    { containerName: "files", blobName: key, permissions: BlobSASPermissions.parse(permissions), startsOn, expiresOn, protocol: SASProtocol.Https },
+    delegationKey,
+    account
+  );
+  return `${container.getBlockBlobClient(key).url}?${sas}`;
+}
+
+// works for 3 hours, like Gadget's private file URLs
+export const privateFileUrl = (key: string) => signedUrl(key, "r", new Date(Date.now() + 3 * 60 * 60 * 1000));
+// the browser sends a PUT with an x-ms-blob-type: BlockBlob header
+export const uploadUrl = (key: string) => signedUrl(key, "cw", new Date(Date.now() + 15 * 60 * 1000));
+```
+
+A route signs an upload for the store that asks, the browser sends the file straight to Blob Storage with the header Put Blob requires, and a second route stands in for a public file field's URL, which never expired on Gadget:
 
 ```typescript
 // in app/routes/api.uploads.tsx
@@ -444,11 +480,11 @@ export const loader = async ({ params }: LoaderFunctionArgs) => {
 
 The order in [cutover.md](../cutover.md) and the guide's [Cut over to the new platform](https://docs.gadget.dev/guides/moving-to-another-platform/azure#cut-over-to-the-new-platform) holds. On Azure:
 
-- **Allow your new host to call Shopify:** add the NAT gateway's address, which `scripts/azure-env.sh` prints, to Shopify's IP allowlist next to Gadget's ASN `396982`. One allowlist holds addresses and ASNs, and Shopify checks the addresses first. Don't add Microsoft's ASN `8075` instead, which allows every Azure customer and every Microsoft service. Only an environment without a NAT gateway, whose outbound addresses can change, needs `8075` and its country. Run Shopify's test again after the first calls, and check it shows no other address.
-- **Scheduled jobs run as soon as they exist:** create them in the Move scheduled work step, with `CREATE_SCHEDULED_JOBS=1 bash scripts/azure-apps.sh ...`, or with the `prune-audit-logs` command from that script on its own.
-- **Background actions with a future `startAt`:** send each one again as a scheduled message with `sender.scheduleMessages(message, startAt)`, with its Gadget id as the `messageId`.
-- **Backfill on Azure:** one message per store on `long-jobs`, which up to 20 executions run at once. Count their connections with the apps' replicas.
-- **Load records as `myadmin` on port 5432,** from a **PostgreSQL dump (.sql)** exported to a ZIP or S3, and from an address you add to the firewall for the load and remove afterwards. The load writes every store's rows without setting `app.shop_id`.
+- **Prepare, the allowlist:** add the NAT gateway's address, which `scripts/azure-env.sh` prints, to Shopify's IP allowlist next to Gadget's ASN `396982`. Only an environment without a NAT gateway, whose outbound addresses can change, needs Shopify's cloud provider range for `AzureCloud` in your region instead. Don't add Microsoft's ASN `8075`, which allows every Azure customer and every Microsoft service. Run Shopify's test again after the first calls, and check it shows no other address.
+- **Prepare, the backfill:** run it on Azure, with one message per store on `long-jobs`, which up to 20 executions run at once. Count their connections with the apps' replicas.
+- **Prepare, the first load:** load records as `myadmin` on port 5432, from a **PostgreSQL dump (.sql)** exported to a ZIP or S3, and from an address you add to the firewall for the load and remove afterwards. The load writes every store's rows without setting `app.shop_id`.
+- **Prepare to stop Gadget:** send each background action with a future `startAt` again as a scheduled message with `sender.scheduleMessages(message, startAt)`, with its Gadget id as the `messageId`.
+- **Move tokens:** create the scheduled jobs in this step, because they run as soon as they exist. Use `CREATE_SCHEDULED_JOBS=1 bash scripts/azure-apps.sh ...`, or the `prune-audit-logs` command from that script on its own.
 - **Resize before the day, not on it:** a larger compute size keeps the old `max_connections`, and setting it restarts the server.
 - **App users in Entra External ID:** the just-in-time endpoint gets the typed password as an RSA-encrypted JWE with a `nonce` it must send back, and it needs the exported Gadget hashes until every user has signed in once. Keep the hashes and the endpoint after the switch.
 - **Rollback:** `az containerapp update --image` with the previous tag, for the web app, the worker, and each job. Single revision mode has no way to move traffic back to an earlier revision, and migrations stay applied.
@@ -458,9 +494,9 @@ The order in [cutover.md](../cutover.md) and the guide's [Cut over to the new pl
 No Azure account was used, so nothing was deployed. Run locally on 12 November 2026:
 
 - `preflight.ts` against fixtures that reproduce each check and a fixture that passes all of them, plus the complete examples above.
-- Every `az` command in `scripts/azure-env.sh`, `scripts/azure-apps.sh`, and `scripts/deploy.sh` was parsed by Azure CLI 2.88.0 in its Docker image, unauthenticated, for staging and production. The image has no extensions, so `--scale-rule-identity` was removed before parsing.
+- Every `az` command in `scripts/azure-env.sh`, `scripts/azure-apps.sh`, and `scripts/deploy.sh` was parsed by Azure CLI 2.88.0 in its Docker image, unauthenticated, for staging and production. The image has no extensions, so `--scale-rule-identity` was removed before parsing. The registry, `my-app-shared`, and extension commands were added later and checked only against the CLI's reference pages.
 - The TypeScript blocks typecheck with `@azure/service-bus` 7.10.0, `@azure/storage-blob` 12.34.0, `@azure/identity` 4.14.1, `react-router` 7.18.2, and TypeScript 5.9.3. `lastScheduledRun` ran against daily and hourly schedules across midnight, month, and year boundaries.
-- On Postgres 17.11, with a role standing in for `myadmin` (LOGIN, CREATEDB, CREATEROLE, BYPASSRLS, a member of `azure_pg_admin`, not a superuser): it reads all 3 stores' rows, `db-check.sql` reports both the ownership and `BYPASSRLS`, and the guide's `app_user` reads one store, and with none set fails with `unrecognized configuration parameter "app.shop_id"` on a fresh connection and `invalid input syntax for type bigint: ""` on one a transaction already used.
+- On Postgres 17.11, with a role standing in for `myadmin` (LOGIN, CREATEDB, CREATEROLE, BYPASSRLS, a member of `azure_pg_admin`, not a superuser): it reads all 3 stores' rows, `db-check.sql` reports both the ownership and `BYPASSRLS`, and the guide's `app_user` reads one store. The policy in that run had no `nullif` default. On Postgres 17.6 with the current policy, `app_user` with no store set reads 0 rows, on a fresh connection and on a reused one.
 - Prisma 6.19.3 through PgBouncer 1.26.1 in transaction mode: with `max_prepared_statements` at 0, about half of 300 queries failed with `prepared statement "s0" does not exist` and the like; with `pgbouncer=true`, or at 200, all 300 succeeded.
 - On Azurite 3.37.0 with its API version check off: an upload without `x-ms-blob-type` got `400`, with no error code, `uploadFile` stored the file, the CORS preflight failed without the header in the rule, and `files.$.tsx` redirected to a working signed URL and refused keys outside `public/`.
 

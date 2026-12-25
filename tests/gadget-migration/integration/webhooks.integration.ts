@@ -167,5 +167,24 @@ describe("shopify-webhooks.md", { skip }, () => {
       assert.equal(await waiting(), 0);
       assert.deepEqual(await stored(21), { total_price: "25.00", financial_status: "paid" });
     });
+
+    it("queues nothing when a pending order is refunded, although the field changed", async () => {
+      await write(webhookUpsert(), [22, 1, "30.00", "pending", "2026-11-08T10:00:00Z"]);
+      await processWebhook({ id: 22, total_price: "30.00", financial_status: "refunded", updated_at: "2026-11-08T10:05:00Z" });
+      await tick();
+      assert.deepEqual(queued, []);
+      assert.equal(await waiting(), 0);
+      assert.deepEqual(await stored(22), { total_price: "30.00", financial_status: "refunded" });
+    });
+
+    it("queues one job per order when an order's first two webhooks arrive at the same moment", async () => {
+      // orders/create and orders/updated for orders no row exists for yet, both already paid
+      const orders = Array.from({ length: 5 }, (_, i) => 30 + i);
+      const paid = (id: number, updated_at: string) => processWebhook({ id, total_price: "30.00", financial_status: "paid", updated_at });
+      await Promise.all(orders.flatMap((id) => [paid(id, "2026-11-08T10:00:00Z"), paid(id, "2026-11-08T10:00:01Z")]));
+      await tick();
+      assert.deepEqual(queued.map((job) => Number(job.data.orderId)).sort(), orders);
+      assert.equal(await waiting(), 0);
+    });
   });
 });

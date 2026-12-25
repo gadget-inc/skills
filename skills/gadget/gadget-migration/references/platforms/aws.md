@@ -47,7 +47,7 @@ It reads ECS task definitions (JSON files with `containerDefinitions`, as `aws e
 | `remaining connection slots are reserved`, or `sorry, too many clients already` once every slot is used, during a burst of webhooks | Auto scaling added tasks until their pools passed `max_connections` | A maximum task count for each service, so tasks times pool size stays under it ([Limit connections](https://docs.gadget.dev/guides/moving-to-another-platform/aws#limit-connections)) |
 | `no pg_hba.conf entry for host "10.0.1.25", user "app_user", database "shopify_app", no encryption` | RDS for PostgreSQL 15 and later rejects connections without TLS | `sslmode=require` in the URL, or the client's SSL option |
 | A query with no store set returns every store's rows | The services connect with the master user's URL, and that user owns the tables | A separate `app_user` secret for the services (`aws/owner-skips-rls`, [Rewrite permissions and shop tenancy](https://docs.gadget.dev/guides/moving-to-another-platform/aws#rewrite-permissions-and-shop-tenancy)) |
-| `unrecognized configuration parameter "app.shop_id"`, or `invalid input syntax for type bigint: ""` on a reused connection, from a scheduled job | A job that works across stores runs as `app_user`, with no store set | A `security definer` function owned by the master user, as `prune_audit_logs` below does |
+| A scheduled job deletes or updates nothing for any store and still succeeds | It works across stores as `app_user` with no store set, and the policy hides every row instead of failing | A `security definer` function owned by the master user, as `prune_audit_logs` below does |
 | `Only roles with the BYPASSRLS attribute may create roles with the BYPASSRLS attribute` | The master user has no `BYPASSRLS`, so it can't make the cross-store role [shop-tenancy.md](../shop-tenancy.md#code-that-works-across-stores) describes | The same function |
 | `@prisma/client did not initialize yet` | The task definition's `command` replaced `docker-start`, which ran `prisma generate` | `RUN npx prisma generate` after `COPY . .` (`aws/prisma-generate`) |
 | `exec format error` when a task starts | The image was built on an ARM Mac, and Fargate runs `X86_64` | `docker build --platform linux/amd64` |
@@ -70,7 +70,7 @@ One AWS account per environment, `my-app-staging` and `my-app-production`, with 
 
 ### Task definitions
 
-The guide shows `my-app-web`'s. The worker's differs in its family, command, and ports, and keeps every Shopify variable, because the jobs import `shopify.server.ts`:
+The guide shows `my-app-web`'s. The worker's differs in its family, command, and ports, and keeps every Shopify variable, because the jobs import `shopify.server.ts`. The guide's `esbuild` command writes `build/worker.js`:
 
 ```json
 // in ecs/my-app-worker.json
@@ -86,7 +86,7 @@ The guide shows `my-app-web`'s. The worker's differs in its family, command, and
     {
       "name": "app",
       "image": "IMAGE",
-      "command": ["npm", "run", "worker"],
+      "command": ["node", "build/worker.js"],
       "stopTimeout": 120,
       "linuxParameters": { "initProcessEnabled": true },
       "environment": [
@@ -95,6 +95,7 @@ The guide shows `my-app-web`'s. The worker's differs in its family, command, and
         { "name": "SCOPES", "value": "read_orders" },
         { "name": "JOBS_QUEUE_URL", "value": "https://sqs.us-east-1.amazonaws.com/123456789012/jobs" },
         { "name": "WEBHOOKS_QUEUE_URL", "value": "https://sqs.us-east-1.amazonaws.com/123456789012/webhooks" },
+        { "name": "EXTERNAL_QUEUE_URL", "value": "https://sqs.us-east-1.amazonaws.com/123456789012/external.fifo" },
         { "name": "SCHEDULER_ROLE_ARN", "value": "arn:aws:iam::123456789012:role/my-app-scheduler" }
       ],
       "secrets": [
@@ -142,7 +143,7 @@ Run `prisma migrate resolve` with the same task definition and a command overrid
 
 ### Queues and schedules
 
-The queues with Gadget's retry counts, and the scheduler's role and schedules. Run it with `DISABLED` when you set up an account, and with `ENABLED` in the cutover's "Move scheduled work" step. Each schedule is created once and then replaced whole, because `update-schedule` takes the whole definition:
+The queues with Gadget's retry counts, and the scheduler's role and schedules. Run it with `DISABLED` when you set up an account, and with `ENABLED` in the cutover's **Move tokens** step, once the jobs can call Shopify for every store. Each schedule is created once and then replaced whole, because `update-schedule` takes the whole definition:
 
 ```bash
 # in scripts/aws-queues.sh
@@ -175,7 +176,8 @@ aws sqs create-queue --queue-name external.fifo --attributes "{
   \"RedrivePolicy\": \"{\\\"deadLetterTargetArn\\\":\\\"${ARN}:external-dlq.fifo\\\",\\\"maxReceiveCount\\\":\\\"7\\\"}\"
 }" > /dev/null
 
-# Scheduler sends to the queues as this role, for recurring schedules and for the one-time schedules app/queue.server.ts creates
+# Scheduler sends to the queues as this role, for recurring schedules and for the one-time schedules app/queue.server.ts creates.
+# jobs-dlq takes what Scheduler can't deliver to any of them, because it refuses a FIFO dead-letter queue
 if ! aws iam get-role --role-name my-app-scheduler > /dev/null 2>&1; then
   aws iam create-role --role-name my-app-scheduler --assume-role-policy-document "{
     \"Version\": \"2012-10-17\",
@@ -185,7 +187,7 @@ if ! aws iam get-role --role-name my-app-scheduler > /dev/null 2>&1; then
 fi
 aws iam put-role-policy --role-name my-app-scheduler --policy-name send-jobs --policy-document "{
   \"Version\": \"2012-10-17\",
-  \"Statement\": [{ \"Effect\": \"Allow\", \"Action\": \"sqs:SendMessage\", \"Resource\": [\"${ARN}:jobs\", \"${ARN}:jobs-dlq\"] }]
+  \"Statement\": [{ \"Effect\": \"Allow\", \"Action\": \"sqs:SendMessage\", \"Resource\": [\"${ARN}:jobs\", \"${ARN}:webhooks\", \"${ARN}:external.fifo\", \"${ARN}:jobs-dlq\"] }]
 }"
 
 # one Gadget scheduled action: name, Scheduler's six-field cron, and the job the worker runs.
@@ -228,7 +230,8 @@ const scheduler = new SchedulerClient({});
 export interface EnqueueOptions {
   // Gadget's startAt
   startAt?: Date;
-  // Gadget's id with onDuplicateID: "ignore", for jobs that start more than 15 minutes ahead
+  // the webhook's id, which the worker passes to handleWebhook, or Gadget's id with onDuplicateID: "ignore".
+  // it drops a duplicate only for a job that starts more than 15 minutes ahead
   id?: string;
 }
 
@@ -240,7 +243,7 @@ function queueArn(queueUrl: string) {
 }
 
 export async function enqueue(queueUrl: string, job: string, payload: unknown, options: EnqueueOptions = {}) {
-  const body = JSON.stringify({ job, payload });
+  const body = JSON.stringify({ id: options.id, job, payload });
   const seconds = options.startAt ? Math.ceil((options.startAt.getTime() - Date.now()) / 1000) : 0;
   if (seconds <= 900) {
     // SQS delays a message by at most 900 seconds; a time already past runs now, as Gadget would have
@@ -258,7 +261,13 @@ export async function enqueue(queueUrl: string, job: string, payload: unknown, o
         FlexibleTimeWindow: { Mode: "OFF" },
         // a finished one-time schedule counts against the region's quota until it is deleted
         ActionAfterCompletion: "DELETE",
-        Target: { Arn: queueArn(queueUrl), RoleArn: process.env.SCHEDULER_ROLE_ARN!, Input: body },
+        Target: {
+          Arn: queueArn(queueUrl),
+          RoleArn: process.env.SCHEDULER_ROLE_ARN!,
+          Input: body,
+          // without it, a job Scheduler can't deliver is lost once its retries end
+          DeadLetterConfig: { Arn: queueArn(queueUrl).replace(/[^:]+$/, "jobs-dlq") },
+        },
       })
     );
   } catch (error) {
@@ -268,13 +277,31 @@ export async function enqueue(queueUrl: string, job: string, payload: unknown, o
 }
 ```
 
+Every service that calls `enqueue` with a `startAt` more than 15 minutes ahead needs `SCHEDULER_ROLE_ARN`, so add it to `my-app-web`'s task definition too. Its task role, `my-app-task`, needs two more permissions, or `CreateSchedule` fails with `AccessDeniedException` ([AWS's policy examples](https://docs.aws.amazon.com/scheduler/latest/UserGuide/security_iam_id-based-policy-examples.html)):
+
+```json
+[
+  {
+    "Effect": "Allow",
+    "Action": "scheduler:CreateSchedule",
+    "Resource": "arn:aws:scheduler:us-east-1:123456789012:schedule/default/job-*"
+  },
+  {
+    "Effect": "Allow",
+    "Action": "iam:PassRole",
+    "Resource": "arn:aws:iam::123456789012:role/my-app-scheduler",
+    "Condition": { "StringEquals": { "iam:PassedToService": "scheduler.amazonaws.com" } }
+  }
+]
+```
+
 A one-time schedule is deleted once it runs, so the same id can start a new job after that, where Gadget dropped repeats until a day after the first job succeeded. A job sent to a FIFO queue can't have a per-message delay, so a store's `startAt` job always goes through a schedule, and the schedule's target then needs `SqsParameters` with a `MessageGroupId`.
 
 ### The scheduled job, safe to run twice or at once
 
 Scheduler delivers at least once, retries only its delivery, and starts the next run whether or not the last one finished. The job records each run's scheduled time in a table with a unique key, and takes a transaction-level advisory lock, which RDS Proxy doesn't pin. It also prunes relative to the scheduled time, so a retry hours later deletes the same rows.
 
-The worker connects as `app_user`, so a delete across every store fails with `unrecognized configuration parameter "app.shop_id"`, or with `invalid input syntax for type bigint: ""` on a connection an earlier job set the store on. [shop-tenancy.md](../shop-tenancy.md#code-that-works-across-stores) offers a role with `bypassrls` for such jobs, but RDS's master user doesn't have `BYPASSRLS`, and PostgreSQL lets only a superuser or a role with it create one. On PostgreSQL 18, `create role maint bypassrls` as a role like the master user fails with `Only roles with the BYPASSRLS attribute may create roles with the BYPASSRLS attribute`. Put the cross-store statement in a `security definer` function instead. It runs as its owner, the master user that runs migrations, which owns the table, and `app_user` can call that function and nothing else across stores:
+The worker connects as `app_user`, so a delete across every store with no store set deletes 0 rows and reports success, because the policy hides them all. [shop-tenancy.md](../shop-tenancy.md#code-that-works-across-stores) offers a role with `bypassrls` for such jobs, but RDS's master user doesn't have `BYPASSRLS`, and PostgreSQL lets only a superuser or a role with it create one. On PostgreSQL 18, `create role maint bypassrls` as a role like the master user fails with `Only roles with the BYPASSRLS attribute may create roles with the BYPASSRLS attribute`. Put the cross-store statement in a `security definer` function instead. It runs as its owner, the master user that runs migrations, which owns the table, and `app_user` can call that function and nothing else across stores:
 
 ```sql
 -- in prisma/migrations/<timestamp>_schedule_run/migration.sql
@@ -333,7 +360,7 @@ export async function pruneAuditLogs(scheduledTime: string): Promise<string> {
       const inserted = await tx.$executeRaw`insert into schedule_run (schedule, scheduled_at) values ('prune-audit-logs', ${scheduledAt}) on conflict do nothing`;
       if (inserted === 0) return `skipped: the run for ${scheduledTime} already finished`;
 
-      // every store's rows, through the function the migration owns; app_user's own delete would fail without a store set
+      // every store's rows, through the function the migration owns; app_user's own delete would find no rows without a store set
       const [{ deleted }] = await tx.$queryRaw<{ deleted: bigint }[]>`select prune_audit_logs(${scheduledAt}::timestamptz - interval '90 days') as deleted`;
       return `deleted ${deleted} audit_log rows for the run at ${scheduledTime}`;
     },
@@ -347,7 +374,7 @@ It's [vercel.md](vercel.md)'s pattern keyed on the scheduled time instead of an 
 
 ### Keeping a long job through a deploy
 
-The guide's third way to run the 12-minute action: the worker marks its own task as protected while the job runs, and ECS leaves it running through deploys and scale-in. The task role needs `ecs:UpdateTaskProtection`, and ECS sets `ECS_AGENT_URI` in every task:
+The guide runs a job longer than Fargate's 120-second `stopTimeout` as a task of its own, with `RunTask`. The other way keeps it in the worker: the worker marks its own task as protected while the job runs, and ECS leaves it running through deploys and scale-in. The task role needs `ecs:UpdateTaskProtection`, and ECS sets `ECS_AGENT_URI` in every task:
 
 ```typescript
 // in app/jobs/task-protection.server.ts
@@ -379,17 +406,18 @@ export async function withTaskProtection<T>(minutes: number, work: () => Promise
 }
 ```
 
-For the 12-minute action: `await withTaskProtection(30, () => reconcileShop(shopId))`, inside the worker's job, with the queue's visibility timeout above 12 minutes too. A worker that picks up the next protected job before this one ends keeps its old code until protection expires, so give the long jobs a worker service of their own, with one loop.
+For a 12-minute job: `await withTaskProtection(30, () => reconcileShop(shopId))`, inside the worker's job, with the queue's visibility timeout above 12 minutes too. A worker that picks up the next protected job before this one ends keeps its old code until protection expires, so give the long jobs a worker service of their own, with one loop.
 
 ## Cutover
 
 The order in [cutover.md](../cutover.md) and the guide's [Cut over to the new platform](https://docs.gadget.dev/guides/moving-to-another-platform/aws#cut-over-to-the-new-platform) holds. On AWS:
 
-- **Allowlist:** list the NAT gateways' Elastic IPs (the command in [Checks to run](#checks-to-run)) and add each as an address in Shopify's IP allowlist, next to Gadget's ASN `396982`. Add AWS's ASN and country only for tasks without fixed addresses, such as tasks in public subnets, as [IP allowlists](https://docs.gadget.dev/guides/moving-to-another-platform/aws#ip-allowlists) describes. Remove `396982` after you delete the Gadget app.
-- **Backfill inside the VPC:** run it as a task with `RunTask`, or as jobs on the worker, so its requests leave through the NAT gateways. A backfill from your computer gets `403` once enforcement is on.
-- **Load records as `postgres`:** Data export can't reach a database with no public address, so export a **PostgreSQL dump (.sql)** to S3 and restore and load it through the Session Manager tunnel, to the instance's endpoint with `sslmode=require`, because the load writes every store's rows without setting `app.shop_id`.
-- **Move scheduled work:** `bash scripts/aws-queues.sh ENABLED`, in the same minute you turn off Gadget's scheduler triggers. Then check that `aws scheduler list-schedules` shows each schedule `ENABLED`. Jobs with a future `startAt` go through `enqueue` above.
-- **Secrets:** ECS reads each secret when a task starts, so after you change one, run `aws ecs update-service --force-new-deployment` on each service.
+- **Prepare, the allowlist:** list the NAT gateways' Elastic IPs (the command in [Checks to run](#checks-to-run)) and add each as an address in Shopify's IP allowlist, next to Gadget's ASN `396982`. Only for tasks without fixed addresses, such as tasks in public subnets, add Shopify's cloud provider range for AWS EC2 in your region, as [IP allowlists](https://docs.gadget.dev/guides/moving-to-another-platform/aws#ip-allowlists) describes. Don't add an AWS ASN, which lets in every AWS customer. Remove `396982` once Gadget no longer calls Shopify.
+- **Prepare, the backfill:** run it as a task with `RunTask`, or as jobs on the worker, so its requests leave through the NAT gateways. A backfill from your computer gets `403` once enforcement is on.
+- **Prepare, the first load:** Data export can't reach a database with no public address, so export a **PostgreSQL dump (.sql)** to S3 and restore and load it as `postgres` through the Session Manager tunnel, to the instance's endpoint with `sslmode=require`, because the load writes every store's rows without setting `app.shop_id`.
+- **Prepare to stop Gadget:** send jobs with a future `startAt` again through `enqueue` above. Leave the new schedules `DISABLED`.
+- **Move tokens:** `bash scripts/aws-queues.sh ENABLED`, then check that `aws scheduler list-schedules` shows each schedule `ENABLED`.
+- **Changing a secret, at any step:** ECS reads each secret when a task starts, so after you change one, run `aws ecs update-service --force-new-deployment` on each service.
 - **Rollback:** `aws ecs update-service --cluster my-app --service my-app-web --task-definition my-app-web:41`, and the same for the worker, with the revisions that ran before. It doesn't undo migrations.
 
 ## What wasn't verified
@@ -400,5 +428,7 @@ No AWS account was used, so nothing ran on Fargate, RDS, RDS Proxy, or a real NA
 - `pruneAuditLogs`, `prune_audit_logs`, and the guide's `app_user` grants on PostgreSQL 18, as a role with `CREATEROLE` and `CREATEDB` but not `SUPERUSER` or `BYPASSRLS`, standing in for RDS's master user. Whether RDS itself lets its master user create a `BYPASSRLS` role isn't in AWS's docs; the stand-in can't.
 - `withTaskProtection` against a stand-in for the ECS agent's endpoint, built from the request and responses on AWS's task scale-in protection page.
 - Every TypeScript block, typechecked with the AWS SDK clients and Prisma 6.19.3.
+
+Added later, and not run against the emulator: the scheduler role's access to `webhooks` and `external.fifo`, the task role's two scheduler permissions, and `DeadLetterConfig` on one-time schedules, all from AWS's docs. On PostgreSQL 17.6, `app_user`'s delete with no store set removed 0 rows without an error, and `prune_audit_logs` removed every store's.
 
 From AWS's docs and the guide's fact-check, not reproduced: RDS Proxy's pinning on `set_config` and how much Prisma pins, the 30-second default and 120-second limit of `stopTimeout` on Fargate, the 1 to 6 hours between task role credential rotations, Aurora's pause and resume times, and the CLI's unencrypted and 1-day defaults for `create-db-instance`.

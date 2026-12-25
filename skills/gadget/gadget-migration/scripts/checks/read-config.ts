@@ -151,7 +151,8 @@ export function parseJsoncWithLines(source: string): any {
 }
 
 // ---------------------------------------------------------------------------------------------
-// YAML: block mappings and sequences, plain and quoted scalars, flow [] and {}, block scalars
+// YAML: block mappings and sequences, plain and quoted scalars, flow [] and {}, block scalars, anchors
+// (&name), aliases (*name), and merge keys (<<)
 
 interface YamlLine {
   indent: number;
@@ -174,7 +175,8 @@ function stripYamlComment(text: string): string {
   return text.trimEnd();
 }
 
-function yamlScalar(raw: string): any {
+// `alias` returns the value an anchor named earlier in the file, and throws when there is none.
+function yamlScalar(raw: string, alias: (name: string) => any): any {
   const value = raw.trim();
   if (value === "" || value === "~" || value === "null") return null;
   if (value === "true") return true;
@@ -182,22 +184,42 @@ function yamlScalar(raw: string): any {
   if (/^-?\d+(\.\d+)?$/.test(value)) return Number(value);
   if (value.startsWith('"') && value.endsWith('"')) return JSON.parse(value);
   if (value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1).replace(/''/g, "'");
+  if (value.startsWith("*")) return alias(value.slice(1));
+  if (value.startsWith("&")) throw new Error(`the anchor ${value.split(/\s/)[0]} is somewhere this script can't read`);
   if (value.startsWith("[") && value.endsWith("]")) {
     const inner = value.slice(1, -1).trim();
-    return inner === "" ? [] : splitFlow(inner).map(yamlScalar);
+    return inner === "" ? [] : splitFlow(inner).map((part) => yamlScalar(part, alias));
   }
   if (value.startsWith("{") && value.endsWith("}")) {
     const inner = value.slice(1, -1).trim();
     const object: Record<string, any> = {};
+    const merged: any[] = [];
     if (inner) {
       for (const part of splitFlow(inner)) {
         const colon = part.indexOf(":");
-        object[String(yamlScalar(part.slice(0, colon)))] = yamlScalar(part.slice(colon + 1));
+        const key = part.slice(0, colon);
+        const item = yamlScalar(part.slice(colon + 1), alias);
+        if (key.trim() === "<<") merged.push(item);
+        else object[String(yamlScalar(key, alias))] = item;
       }
     }
-    return object;
+    return yamlMerge(object, merged);
   }
   return value;
+}
+
+// Adds the keys of each merged mapping that the object doesn't set itself. The first mapping to have a key wins.
+function yamlMerge(object: Record<string, any>, merged: any[]): Record<string, any> {
+  for (const source of merged.flat()) {
+    if (!source || typeof source !== "object") throw new Error("<< needs a mapping");
+    for (const key of Object.keys(source)) {
+      if (Object.hasOwn(object, key)) continue;
+      object[key] = source[key];
+      const line = keyLine(source, key);
+      if (line) remember(object, key, line);
+    }
+  }
+  return object;
 }
 
 function splitFlow(inner: string): string[] {
@@ -233,6 +255,13 @@ export function parseYaml(text: string): any {
     rows.push({ indent: stripped.length - stripped.trimStart().length, text: stripped.trim(), line: index + 1 });
   });
   let pos = 0;
+  const anchors = new Map<string, any>();
+  const alias = (name: string) => {
+    if (!anchors.has(name)) throw new Error(`*${name} names no anchor in this file`);
+    return anchors.get(name);
+  };
+  // "&name", alone or before a value
+  const ANCHOR = /^&([^\s,[\]{}]+)(?:\s+(.*))?$/;
 
   function blockScalar(parentIndent: number, folded: boolean): string {
     const parts: string[] = [];
@@ -265,22 +294,33 @@ export function parseYaml(text: string): any {
       if (next.indent === indent && next.text === "-") return sequence(indent);
       return null;
     }
+    const anchor = rest.match(ANCHOR);
+    if (anchor) {
+      const anchored = value(anchor[2], indent);
+      anchors.set(anchor[1], anchored);
+      return anchored;
+    }
     if (/^[|>][-+]?$/.test(rest)) return blockScalar(indent, rest.startsWith(">"));
-    return yamlScalar(rest);
+    return yamlScalar(rest, alias);
   }
 
   function mapping(indent: number): Record<string, any> {
     const object: Record<string, any> = {};
+    const merged: any[] = [];
     while (pos < rows.length && rows[pos].indent === indent && !rows[pos].text.startsWith("- ") && rows[pos].text !== "-") {
       const row = rows[pos];
       const match = row.text.match(YAML_KEY);
       if (!match) throw new Error(`line ${row.line}: expected "key: value"`);
-      const key = String(yamlScalar(match[1]));
       pos++;
+      if (match[1] === "<<") {
+        merged.push(value(match[2], indent));
+        continue;
+      }
+      const key = String(yamlScalar(match[1], alias));
       remember(object, key, row.line);
       object[key] = value(match[2], indent);
     }
-    return object;
+    return yamlMerge(object, merged);
   }
 
   function sequence(indent: number): any[] {
@@ -289,9 +329,11 @@ export function parseYaml(text: string): any {
       const row = rows[pos];
       const content = row.text === "-" ? "" : row.text.slice(2).trimStart();
       remember(array, array.length, row.line);
-      if (content === "") {
+      if (content === "" || ANCHOR.test(content)) {
+        // "- &name" before a mapping on the lines below, or before a value on this one
+        if (YAML_KEY.test(content.match(ANCHOR)?.[2] ?? "")) throw new Error(`line ${row.line}: this script can't read an anchor on a key`);
         pos++;
-        array.push(value(undefined, indent));
+        array.push(value(content, indent));
       } else if (YAML_KEY.test(content) && !/^["'].*["']$/.test(content)) {
         // "- key: value" starts a mapping whose keys line up with "key"
         const contentIndent = indent + (row.text.length - content.length);
@@ -299,7 +341,7 @@ export function parseYaml(text: string): any {
         array.push(mapping(contentIndent));
       } else {
         pos++;
-        array.push(yamlScalar(content));
+        array.push(yamlScalar(content, alias));
       }
     }
     return array;

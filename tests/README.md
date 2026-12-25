@@ -10,10 +10,13 @@ No dependencies, Node 22.18+ or 23.6+:
 node --test "tests/**/*.test.ts"
 ```
 
-- `gadget-migration/shopify-signatures.test.ts`: `assets/shopify-signatures.ts` against Shopify's published examples (the OAuth callback and both app proxy examples, signed with the secret `hush`) and against forged, reordered, re-split, and stale requests.
+`.github/workflows/test.yml` runs them on Node 22.18 and 24 for every pull request and every push to `main`. The integration tests below don't run there, so run the folders your change touches.
+
+- `gadget-migration/shopify-signatures.test.ts`: `assets/shopify-signatures.ts` against Shopify's published examples (the OAuth callback and both app proxy examples, signed with the secret `hush`) and against forged, reordered, re-split, replayed, and stale requests. It also covers the app proxy requests Shopify documents as readable two ways, extension tokens, tokens the admin issued, and a missing secret.
 - `gadget-migration/shopify-tokens.test.ts`: the token refresh and exchange code in `references/shopify-tokens.md`, against a local stand-in for Shopify's token endpoint.
 - `gadget-migration/shopify-token-move.test.ts`: the token move script in `references/shopify-tokens.md`, against stand-ins for the Gadget client, Prisma, and Shopify's token endpoint in `fixtures/fake-token-move`. It covers stores Shopify refuses, reruns, and a run that dies between saving a session and clearing Gadget's refresh token.
 - `gadget-migration/inventory.test.ts`: `scripts/inventory.ts` on the sample app in `gadget-migration/fixtures/sample-app`.
+- `gadget-migration/inventory-edge-cases.test.ts`: the same script on small apps written with other syntax and layouts, and its options and exit codes.
 - `gadget-migration/data-export.test.ts`: the Internal API export script in `references/data-export.md`, against the fake client in `fixtures/fake-gadget-client`, including failed requests and restarts.
 - `gadget-migration/coverage-*.test.ts`: the BigCommerce verifier in `assets/bigcommerce-signed-payload.ts`, the API key code in `references/external-api-clients.md`, and the Hookdeck signature check in `references/shopify-webhooks.md`.
 
@@ -30,7 +33,7 @@ DATABASE_URL=postgres://postgres@127.0.0.1:5432/postgres REDIS_URL=redis://127.0
 
 `PGBOUNCER_PORT` changes the pooler's port (default 64352).
 
-Shopify's app library, from `gadget-migration/shopify-template`, against a local stand-in for Shopify. The tests that run `claimInstall` from `references/shopify-webhooks.md` inside the library's `afterAuth` hook, and drain its jobs with the outbox code from `references/actions-and-transactions.md`, need Postgres and skip without `DATABASE_URL`:
+Shopify's app library 4.0.8, from `gadget-migration/shopify-template`, against a local stand-in for Shopify, with `assets/shopify-signatures.ts` on the same requests. The tests that run `claimInstall` from `references/shopify-webhooks.md` inside the library's `afterAuth` hook, and drain its jobs with the outbox code from `references/actions-and-transactions.md`, need Postgres and skip without `DATABASE_URL`:
 
 ```bash
 cd tests/gadget-migration/shopify-template
@@ -69,13 +72,13 @@ npm test
 
 The files in `references/platforms/`, `scripts/preflight.ts` with its check modules in `scripts/checks/`, and `scripts/db-check.sql` have tests of their own.
 
-**Unit tests**, in the run above: `gadget-migration/platforms-<platform>.test.ts` runs each platform's checks against a fake app in `fixtures/preflight/<platform>-bad`, which should trigger every check at the right file and line, and `<platform>-good`, which should trigger none. `platforms-common.test.ts` also covers the YAML, TOML, JSONC, and Dockerfile readers and the command line.
+**Unit tests**, in the run above: `gadget-migration/platforms-<platform>.test.ts` runs each platform's checks against a fake app in `fixtures/preflight/<platform>-bad`, which should trigger every check at the right file and line, and `<platform>-good`, which should trigger none. `platforms-common.test.ts` also covers the YAML, TOML, JSONC, and Dockerfile readers and the command line. `preflight-edge-cases.test.ts` covers code written another way (destructured or bracketed environment variables, type arguments, `require`, Windows line endings, split Prisma schemas, YAML anchors), and the exit codes when there is nothing to check.
 
 **Integration tests**, one folder per platform with its own `package.json`. Run `npm install`, then `npm test`, in each. Each test skips when the service it needs isn't given. `platform-blocks.ts` writes a reference's TypeScript blocks into a project, with stubs for app files the reference doesn't show, and runs `tsc` on them, so every folder typechecks its reference's code.
 
 | Folder | What it runs | Needs |
 |---|---|---|
-| `platforms-common` | `assets/*.ts` typechecked as copied; `db-check.sql` as a superuser, a role without a policy, and through PgBouncer; the prepared statement check; Prisma's errors for the template's SQLite migration; the BullMQ worker built with `build:worker` and stopped mid-job | `DATABASE_URL` (superuser, with pgvector available), `PGBOUNCER_URL` and `PGBOUNCER_NO_PREPARED_URL` (PgBouncer in transaction mode with `max_prepared_statements` at 100 and at 0, without a database name), `REDIS_URL` (a Redis nothing else uses) |
+| `platforms-common` | `assets/*.ts` typechecked as copied; `db-check.sql` as a superuser, a role without a policy, a role that inherits from the tables' owner, on views with and without `security_invoker`, and through PgBouncer; the prepared statement check; Prisma's errors for the template's SQLite migration; the BullMQ worker built with `build:worker` and stopped mid-job | `DATABASE_URL` (superuser, with pgvector available), `PGBOUNCER_URL` and `PGBOUNCER_NO_PREPARED_URL` (PgBouncer in transaction mode with `max_prepared_statements` at 100 and at 0, without a database name), `REDIS_URL` (a Redis nothing else uses) |
 | `platforms-render` | The Blueprint against Render's JSON schema, BullMQ on Valkey with `allkeys-lru` and `noeviction`, stalled jobs, Prisma Migrate's lock through PgBouncer, the Workflows starter against a stand-in API | `DATABASE_URL`, `PGBOUNCER_URL` (transaction mode, same server), Docker, network access for the schema |
 | `platforms-railway` | The project file against the `railway` package, the Redis append-only switch on `redis:8.2`, ioredis on an IPv6-only network, presigned bucket URLs | Docker |
 | `platforms-fly-io` | Both `fly.toml` files with `fly config validate --strict`, the Dockerfile and `supercronic -test`, web and worker shutdown on Valkey, Prisma's `release_command` | `FLYCTL` (a flyctl binary), `DATABASE_URL`, Docker |

@@ -1,6 +1,6 @@
-// A small scanner for JavaScript and TypeScript source, used by the Inngest, Trigger.dev, Hookdeck,
-// Cloudflare, and Vercel checks: it skips strings, template literals, and comments, so brackets and calls
-// inside them don't count, and reads object literals by their top-level keys.
+// A small scanner for JavaScript and TypeScript source, used by the checks and the inventory: it skips
+// strings, template literals, and comments, so brackets and calls inside them don't count, and reads
+// object literals by their top-level keys.
 
 export function skipString(text: string, i: number): number {
   const quote = text[i];
@@ -303,4 +303,74 @@ export function blank(text: string, spans: [number, number][]): string {
 // Spans of every `$transaction(...)` and `.transaction(...)` call: Prisma, Drizzle, Knex, Kysely.
 export function transactionSpans(text: string): [number, number][] {
   return [...calls(text, "\\$transaction"), ...calls(text, "\\.transaction")].map((c) => [c.open, c.close]);
+}
+
+// Matches an import of the package, by name: import ... from, a bare import, import(), and require().
+export function packageImport(name: string): RegExp {
+  return new RegExp(`(?:\\bfrom\\s*|\\bimport\\s*\\(\\s*|\\brequire\\s*\\(\\s*|^[ \\t]*import\\s+)["']${name.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}["']`, "m");
+}
+
+export const importsPackage = (text: string, name: string) => packageImport(name).test(text);
+
+const newlines = (text: string) => "\n".repeat(text.split("\n").length - 1);
+
+// The index of the ">" that closes the type arguments whose "<" is at `open`, or -1.
+function closingAngle(text: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"' || c === "'") i = skipString(text, i);
+    else if (c === "(" || c === "[" || c === "{") {
+      i = closing(text, i);
+      if (i < 0) return -1;
+    } else if (c === "<") depth++;
+    else if (c === "=" && text[i + 1] === ">") i++;
+    else if (c === ">" && --depth === 0) return i;
+    else if (c === ";" || c === ")" || c === "}") return -1;
+  }
+  return -1;
+}
+
+// Rewrites the ways to spell the same thing to the one the checks look for. It never adds or removes a
+// line, so a line number in the result is the line in the file:
+//   process.env["X"], process.env?.X, process.env.X!  -> process.env.X
+//   const { X, Y: y = "z" } = process.env             -> const X = process.env.X, y = process.env.Y ?? "z"
+//   new Worker<Job>(, new bullmq.Worker(              -> new Worker(
+export function normalizeSource(text: string): string {
+  let out = text
+    .replace(/\bprocess\s*\.\s*env\s*(?:\?\.)?\s*\[\s*(["'`])([A-Za-z_$][\w$]*)\1\s*\]/g, (all, _quote, name) => `process.env.${name}${newlines(all)}`)
+    .replace(/\bprocess\.env\?\.(?=[A-Za-z_$])/g, "process.env.")
+    .replace(/\b(process\.env\.[A-Za-z_$][\w$]*)!(?!=)/g, "$1");
+
+  out = out.replace(/\b(const|let|var)(\s*)\{([^{}]*)\}(\s*=\s*process\.env)\b(?!\s*[.[?(])/g, (all, keyword: string, gap: string, names: string, tail: string) => {
+    const parts = names.split(",");
+    if (parts.length > 1 && !parts[parts.length - 1].trim()) parts[parts.length - 2] += parts.pop();
+    const read = parts.map((part) => {
+      const m = /^(\s*)([A-Za-z_$][\w$]*)(?:\s*:\s*([A-Za-z_$][\w$]*))?(?:\s*=\s*("[^"\n]*"|'[^'\n]*'|[\w$.]+))?(\s*)$/.exec(part);
+      return m && `${m[1]}${m[3] ?? m[2]} = process.env.${m[2]}${m[4] ? ` ?? ${m[4]}` : ""}${newlines(part.slice(m[1].length, part.length - m[5].length))}${m[5]}`;
+    });
+    // a rest element, a comment, or a default that is a call: leave the statement as it is
+    if (read.some((part) => !part)) return all;
+    // the braces go, and so do the spaces inside them, but not a line break
+    const list = `${gap}${read.join(",")}${newlines(tail)}`;
+    return `${keyword} ${list.replace(/^[ \t]+|[ \t]+$/g, "")}`;
+  });
+
+  // the names `import * as bullmq`, `import pg`, and `const pg = require("pg")` give these packages
+  const namespaces = new Set([...out.matchAll(/(?:\bimport\s+(?:\*\s*as\s+)?|\b(?:const|let|var)\s+)([\w$]+)\s*(?:\bfrom|=\s*(?:await\s+import|require)\s*\()\s*["'](?:bullmq|ioredis|pg)["']/g)].map((m) => m[1]));
+  const made = /\bnew\s+(?:([\w$]+)\s*\.\s*)?(Worker|Queue|QueueEvents|Pool|Client|IORedis|Redis)\s*(?=[<(])/g;
+  let result = "";
+  let from = 0;
+  for (const m of out.matchAll(made)) {
+    let open = m.index! + m[0].length;
+    if (out[open] === "<") {
+      open = closingAngle(out, open) + 1;
+      if (open > 0) open = nextToken(out, open);
+    }
+    if (open <= 0 || out[open] !== "(") continue;
+    const owner = m[1] && !namespaces.has(m[1]) ? `${m[1]}.` : "";
+    result += `${out.slice(from, m.index!)}new ${owner}${m[2]}(${newlines(out.slice(m.index!, open))}`;
+    from = open + 1;
+  }
+  return result + out.slice(from);
 }

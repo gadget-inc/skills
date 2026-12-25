@@ -600,7 +600,7 @@ function ownerFindings(repo: Repo, commands: Gcloud[], findings: Finding[]) {
       line: job.line,
       message: `The migration job ${job.positional[3]} reads ${migrationVar} from the secret ${secret}, and ${serviceName(service)} reads ${appVar} from the same secret, so the services connect as the user that runs migrations and owns the tables. Postgres skips row-level security for a table's owner, so the policies on ${tables.join(", ")} (${unforced[0].file}) never apply to them.`,
       error: "a query with no store set returns every store's rows",
-      fix: `Give ${job.positional[3]} a second secret, such as migrate-database-url, with the postgres URL, and put the URL of an app role you create with SQL in ${secret}, as the guide's section shows. Then check once as that role that a query without app.shop_id set fails with unrecognized configuration parameter "app.shop_id" on a fresh connection, or invalid input syntax for type bigint: "" on a reused one, or run scripts/db-check.sql as it.`,
+      fix: `Give ${job.positional[3]} a second secret, such as migrate-database-url, with the postgres URL, and put the URL of an app role you create with SQL in ${secret}, as the guide's section shows. Then check once as that role that a query without app.shop_id set returns 0 rows, or run scripts/db-check.sql as it.`,
       docs: `${GUIDE}#rewrite-permissions-and-shop-tenancy`,
     });
   }
@@ -700,7 +700,7 @@ function poolingFindings(repo: Repo, commands: Gcloud[], findings: Finding[]) {
     });
   }
   // Graphile Worker, or the app's own LISTEN, needs a session that a transaction pool doesn't keep
-  const listeners: { file: string; line: number; what: string }[] = [];
+  const listeners: { file: string; line?: number; what: string }[] = [];
   if (repo.dependencies()["graphile-worker"]) listeners.push({ file: "package.json", line: lineOf(repo.read("package.json") ?? "", /"graphile-worker"/), what: "Graphile Worker, which learns about new jobs through LISTEN," });
   for (const file of repo.sourceFiles()) {
     const text = repo.read(file) ?? "";

@@ -8,6 +8,8 @@ This file's examples use Hyperdrive, and the D1 note under "Complete examples" s
 
 For Cloudflare itself (product choice, bindings, Wrangler commands and config), load Cloudflare's `cloudflare` and `wrangler` skills: in Claude Code, `/plugin marketplace add cloudflare/skills` then `/plugin install cloudflare@cloudflare`; elsewhere, `npx skills add https://github.com/cloudflare/skills`. That skill prefers the `cf` CLI for new projects; with this file's `wrangler.jsonc`, use Wrangler.
 
+Install version 1 of the Vite plugin, `npm install --save-dev @cloudflare/vite-plugin@^1 wrangler`. npm's `latest` is version 2, which reads `cloudflare.config.ts` instead of `wrangler.jsonc` and deploys with `cf` ([Migrate from v1 to v2](https://developers.cloudflare.com/workers/vite-plugin/v2-beta/)).
+
 Read [common.md](common.md) first.
 
 ## Checks to run
@@ -18,6 +20,7 @@ node path/to/skills/gadget-migration/scripts/preflight.ts path/to/new-app --plat
 
 | Check | What it catches | How to check by hand |
 |---|---|---|
+| `cloudflare/vite-plugin-v2` | `@cloudflare/vite-plugin` 2 or later, or `latest`, in an app with a Wrangler configuration file, which version 2 doesn't read | `npm ls @cloudflare/vite-plugin` prints a version that starts with 1 |
 | `cloudflare/entry-pipeable-stream`, `cloudflare/prisma-client` | Two template files that expect Node: `entry.server.tsx` and Prisma's default client. On D1 the Prisma fix is `@prisma/adapter-d1` | |
 | `cloudflare/postgres-session-storage` | **Hyperdrive.** The template's other Node file: Shopify's PostgreSQL session storage | |
 | `cloudflare/module-scope-client` | **Hyperdrive.** A `pg` or `postgres` client created when the module loads | |
@@ -45,11 +48,12 @@ Every row was reproduced locally with Wrangler 4.160.0, with the Cloudflare Vite
 
 | You see | Cause | Fix |
 |---|---|---|
+| ``Error: Found `wrangler.jsonc` but no `cloudflare.config.ts`.`` from `react-router build` or `vite dev` | Version 2 of the Vite plugin. Reproduced with 2.2.3 | `npm install --save-dev @cloudflare/vite-plugin@^1` |
 | `Error: No such module "assets/.prisma/client/default".` on every request | The template's Prisma client | Node-postgres through Hyperdrive, or Prisma with `@prisma/adapter-pg`, or with `@prisma/adapter-d1` on D1 ([Run Shopify's app template on Workers](https://docs.gadget.dev/guides/moving-to-another-platform/cloudflare#run-shopify-s-app-template-on-workers)) |
 | `TypeError: server_browserExports.renderToPipeableStream is not a function` | The template's `entry.server.tsx` | The entry file below |
 | `Disallowed operation called within global scope. Asynchronous I/O (ex: fetch() or connect()), setting a timeout, and generating random values are not allowed within global scope.` | **Hyperdrive.** A `pg` `Client` created when a module loads, which fails every route because all routes share one server build. A `PostgreSQLSessionStorage` created there fails every request that uses it | Open clients inside a handler ([Connect through Hyperdrive](https://docs.gadget.dev/guides/moving-to-another-platform/cloudflare#connect-through-hyperdrive)) |
 | `The Workers runtime canceled this request because it detected that your Worker's code had hung and would never generate a response.` on the second request | **Hyperdrive.** A client opened in one request and kept for the next | A client per request, closed in `finally` |
-| `duplicate key value violates unique constraint "pg_type_typname_nsp_index"` | **Hyperdrive.** `PostgreSQLSessionStorage` created per call on an empty database: 10 of 10 concurrent first calls failed in Node | The guide's `workerSessionStorage` |
+| `duplicate key value violates unique constraint "pg_type_typname_nsp_index"` | **Hyperdrive.** `PostgreSQLSessionStorage` created per call on an empty database: 10 of 10 concurrent first calls failed in Node | The guide's [`workerSessionStorage`](https://docs.gadget.dev/guides/moving-to-another-platform/cloudflare#run-shopify-s-app-template-on-workers) |
 | `Detected an empty appUrl configuration` under `vite dev` | Every var is inside an environment and `CLOUDFLARE_ENV` isn't set | The `vite.config.ts` below |
 | OAuth and redirects go to `https://staging.example.com` while you test through the `shopify app dev` tunnel | The Worker reads its vars and `.dev.vars`, never the shell. Not even `CLOUDFLARE_INCLUDE_PROCESS_ENV=true` passes the CLI's `SHOPIFY_APP_URL` through | The `vite.config.ts` below, and the development app's secret in `.dev.vars` ([Run your app locally](https://docs.gadget.dev/guides/moving-to-another-platform/cloudflare#run-your-app-locally)) |
 | `"hyperdrive" exists at the top level, but not on "env.staging".` | Environments don't inherit bindings, `vars`, or `secrets` | Repeat them in each environment |
@@ -73,11 +77,11 @@ Every row was reproduced locally with Wrangler 4.160.0, with the Cloudflare Vite
 
 ## Complete examples
 
-These files run Shopify's React Router template on Workers with node-postgres, next to the guide's [`withDb`](https://docs.gadget.dev/guides/moving-to-another-platform/cloudflare#connect-through-hyperdrive), `workerSessionStorage`, `ShopGate`, `ProcessWebhook`, and `ReconcileShop`. Built for staging and served by the Vite plugin against local Postgres, the app answered two deliveries of one webhook with `200` and ran one Workflow, the `0 2 * * *` cron deleted 12,000 old `audit_log` rows in 5,000-row steps, and the hourly cron started one `ReconcileShop` per store.
+These files run Shopify's React Router template on Workers with node-postgres, next to two files from the guide: [`app/db.server.ts`](https://docs.gadget.dev/guides/moving-to-another-platform/cloudflare#connect-through-hyperdrive) with `withDb`, and [`app/session-storage.server.ts`](https://docs.gadget.dev/guides/moving-to-another-platform/cloudflare#run-shopify-s-app-template-on-workers) with `workerSessionStorage`. The files under `app/services/` that they import, other than `files.server.ts`, are your own code: `handleWebhook({ shop, topic, payload })`, `reconcileShop(shop)`, and `notifyExternalSystem(job)`. Built for staging and served by the Vite plugin against local Postgres, the app answered two deliveries of one webhook with `200` and ran one Workflow, the `0 2 * * *` cron deleted 12,000 old `audit_log` rows in 5,000-row steps, and the hourly cron started one `ReconcileShop` per store.
 
 ### `wrangler.jsonc`
 
-The guide's file plus what it leaves out: `triggers`, the Shopify vars, and the R2 endpoint. `wrangler deploy --dry-run` accepts each environment's build. Deploy each with `CLOUDFLARE_ENV=production react-router build && wrangler deploy` after your migrations run over the database's own connection string, and type it with `wrangler types --env production --strict-vars=false`:
+Every binding and variable the files below use, for both environments. `wrangler deploy --dry-run` accepts each environment's build. Deploy each with `CLOUDFLARE_ENV=production react-router build && wrangler deploy` after your migrations run over the database's own connection string, and type it with `wrangler types --env production --strict-vars=false`:
 
 ```jsonc
 // in wrangler.jsonc
@@ -93,7 +97,7 @@ The guide's file plus what it leaves out: `triggers`, the Shopify vars, and the 
   "env": {
     "production": {
       "routes": [{ "pattern": "app.example.com", "custom_domain": true }],
-      // add these in the cutover's "Move scheduled work" deploy. "crons": [] turns them off, deleting the key doesn't
+      // add these in the deploy for the cutover's Move tokens step. "crons": [] turns them off, deleting the key doesn't
       "triggers": { "crons": ["0 2 * * *", "0 * * * *"] },
       "vars": { "APP_ENV": "production", "SHOPIFY_APP_URL": "https://app.example.com", "SHOPIFY_API_KEY": "<production client_id>", "SCOPES": "write_products", "R2_ENDPOINT": "https://<account id>.r2.cloudflarestorage.com", "R2_BUCKET": "my-app-files" },
       "secrets": { "required": ["SHOPIFY_API_SECRET", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"] },
@@ -128,7 +132,7 @@ The guide's file plus what it leaves out: `triggers`, the Shopify vars, and the 
 
 ### `workers/app.ts`
 
-The entry file: React Router for requests, the guide's queue consumer as `consumeExternal(batch, env)`, and one `scheduled` handler for both crons. Write `PruneAuditLogs` like the guide's Workflows, with one `step.do` per batch of a few thousand deletes, so a retry repeats one batch and no statement nears Hyperdrive's 60-second limit. The instance id stops only a repeat of the same run, so a job that can outlast its interval also needs a lock. In a Workflow with several steps, take a `ShopGate` lease named for the job, with a limit of 1, as the D1 note below says, because a transaction-level advisory lock ends with the step that took it:
+The entry file: React Router for requests, `consumeExternal` for the queue, and one `scheduled` handler for both crons. The instance id stops only a repeat of the same run, so a job that can outlast its interval also needs a lock. In a Workflow with several steps, take a `ShopGate` lease named for the job, with a limit of 1, as the D1 note below says, because a transaction-level advisory lock ends with the step that took it:
 
 ```typescript
 // in workers/app.ts
@@ -162,7 +166,7 @@ export default {
     // routes read bindings as context.cloudflare.env, such as context.cloudflare.env.PROCESS_WEBHOOK
     return requestHandler(request, { cloudflare: { env, ctx } });
   },
-  // the consumer from the guide's "Limit concurrency per store", moved to its own file
+  // the consumer in "Per-store limits and Workflows" below
   queue: consumeExternal,
   async scheduled(controller, env) {
     const at = new Date(controller.scheduledTime).toISOString();
@@ -185,6 +189,150 @@ export default {
     }
   },
 } satisfies ExportedHandler<Env, ExternalJob>;
+```
+
+### Per-store limits and Workflows
+
+`ShopGate` is a Durable Object with one instance per store. It hands out leases, so a store never runs more than 2 of these jobs at once:
+
+```typescript
+// in workers/shop-gate.ts
+import { DurableObject } from "cloudflare:workers";
+
+// one object per store, named after the store's id
+export class ShopGate extends DurableObject<Env> {
+  // these methods never await, so two calls for the same store never interleave
+  acquire(jobId: string, limit: number, leaseMs: number): boolean {
+    const now = Date.now();
+    const leases = this.ctx.storage.kv.get<Record<string, number>>("leases") ?? {};
+    for (const [id, expiresAt] of Object.entries(leases)) {
+      // a lease left behind by a consumer that crashed expires on its own
+      if (expiresAt < now) delete leases[id];
+    }
+    if (!(jobId in leases) && Object.keys(leases).length >= limit) return false;
+    leases[jobId] = now + leaseMs;
+    this.ctx.storage.kv.put("leases", leases);
+    return true;
+  }
+
+  release(jobId: string): void {
+    const leases = this.ctx.storage.kv.get<Record<string, number>>("leases") ?? {};
+    delete leases[jobId];
+    this.ctx.storage.kv.put("leases", leases);
+  }
+}
+```
+
+The queue consumer takes a lease before each job. When the store has none free, it sends the message again with a delay, because `message.retry()` counts toward `max_retries`, and a message that kept finding its store busy would be dropped without running. The job type needs an optional `failures` number, which carries the count to the new message. Keep `max_retries` at 6 or more, or Cloudflare deletes a message before this code gives up on it:
+
+```typescript
+// in workers/external-consumer.ts
+import { notifyExternalSystem, type ExternalJob } from "../app/services/external.server";
+
+export async function consumeExternal(batch: MessageBatch<ExternalJob>, env: Env) {
+  for (const message of batch.messages) {
+    // failures from earlier copies of this job, plus this copy's earlier deliveries
+    const failures = (message.body.failures ?? 0) + message.attempts - 1;
+    const gate = env.SHOP_GATE.getByName(message.body.shopId);
+    // the lease lasts 15 minutes, the longest a consumer can run
+    if (!(await gate.acquire(message.id, 2, 15 * 60 * 1000))) {
+      await env.EXTERNAL_QUEUE.send({ ...message.body, failures }, { delaySeconds: 30 });
+      message.ack();
+      continue;
+    }
+    try {
+      await notifyExternalSystem(message.body);
+      message.ack();
+    } catch (error) {
+      if (failures < 6) {
+        // 6 retries starting 1 second apart and doubling, like a Gadget background action
+        message.retry({ delaySeconds: 2 ** failures });
+      } else {
+        console.error("giving up after 7 attempts", message.body, error);
+        message.ack();
+      }
+    } finally {
+      await gate.release(message.id);
+    }
+  }
+}
+```
+
+`ProcessWebhook` runs each webhook that the guide's [webhook route](https://docs.gadget.dev/guides/moving-to-another-platform/cloudflare#receive-webhooks) starts, with `{ shop, topic, payload }` as its parameters:
+
+```typescript
+// in workers/workflows/process-webhook.ts
+import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
+import { handleWebhook } from "../../app/services/webhooks.server";
+
+type WebhookParams = { shop: string; topic: string; payload: unknown };
+
+export class ProcessWebhook extends WorkflowEntrypoint<Env, WebhookParams> {
+  async run(event: WorkflowEvent<WebhookParams>, step: WorkflowStep) {
+    await step.do(
+      "handle webhook",
+      // 9 retries give the step 10 attempts, starting 2 seconds apart, like Gadget's webhook processing
+      { retries: { limit: 9, delay: "2 seconds", backoff: "exponential" } },
+      async () => await handleWebhook(event.payload)
+    );
+  }
+}
+```
+
+`ReconcileShop` takes the same lease in a step, and sleeps between tries, which uses none of its retries:
+
+```typescript
+// in workers/workflows/reconcile-shop.ts
+import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
+import { reconcileShop } from "../../app/services/reconcile.server";
+
+export class ReconcileShop extends WorkflowEntrypoint<Env, { shopId: string }> {
+  async run(event: WorkflowEvent<{ shopId: string }>, step: WorkflowStep) {
+    const gate = this.env.SHOP_GATE.getByName(event.payload.shopId);
+    // longer than the step's 30-minute timeout, so the lease outlasts each attempt
+    const leaseMs = 35 * 60 * 1000;
+    for (let attempt = 1; ; attempt++) {
+      const acquired = await step.do(`acquire lease ${attempt}`, async () => await gate.acquire(event.instanceId, 2, leaseMs));
+      if (acquired) break;
+      await step.sleep(`wait for lease ${attempt}`, "30 seconds");
+    }
+    try {
+      await step.do("reconcile", { timeout: "30 minutes", retries: { limit: 6, delay: "1 second", backoff: "exponential" } }, async () => {
+        // renews the lease, or fails this attempt to retry later if another job took the slot during a pause
+        if (!(await gate.acquire(event.instanceId, 2, leaseMs))) throw new Error("lease lost");
+        await reconcileShop(event.payload.shopId);
+      });
+    } finally {
+      // releases the lease even when every attempt fails
+      await step.do("release lease", async () => await gate.release(event.instanceId));
+    }
+  }
+}
+```
+
+`PruneAuditLogs` deletes one batch per step, so a retry repeats one batch and no statement nears Hyperdrive's 60-second limit:
+
+```typescript
+// in workers/workflows/prune-audit-logs.ts
+import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
+import { withDb } from "../../app/db.server";
+
+const BATCH = 5000;
+
+export class PruneAuditLogs extends WorkflowEntrypoint<Env> {
+  async run(event: WorkflowEvent<unknown>, step: WorkflowStep) {
+    for (let batch = 1; ; batch++) {
+      // 4 retries make the 5 attempts Gadget gave a scheduled action
+      const deleted = await step.do(`delete batch ${batch}`, { retries: { limit: 4, delay: "1 second", backoff: "exponential" } }, async () =>
+        withDb(async (db) => {
+          const result = await db.query("delete from audit_log where id in (select id from audit_log where created_at < now() - interval '90 days' limit $1)", [BATCH]);
+          return result.rowCount ?? 0;
+        })
+      );
+      if (deleted < BATCH) return { batches: batch };
+    }
+  }
+}
 ```
 
 ### `app/entry.server.tsx`
@@ -342,9 +490,9 @@ The order in [cutover.md](../cutover.md) and the guide's [Cut over to the new pl
 
 - **Data export reaches Postgres hosts on the internet,** such as Neon and Supabase, through the **PostgreSQL database** destination. Run the load script and index builds over the database's own connection string, not Hyperdrive, which stops a statement after 60 seconds ([Load your records](https://docs.gadget.dev/guides/moving-to-another-platform/cloudflare#load-your-records)).
 - **Uploaded files can go straight to R2:** export to **S3-compatible storage** with `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` as the endpoint, `auto` as the signing region, an R2 API token with **Object Read & Write** on that bucket, and only **Uploaded files attached to records** checked ([Search, files, and other services](https://docs.gadget.dev/guides/moving-to-another-platform/cloudflare#search-files-and-other-services)).
-- **Crons run from the deploy that adds them**, and a new one can take 15 minutes to start. Add `triggers.crons` in the "Move scheduled work" deploy. To stop them, deploy `"crons": []`.
-- **Backfills run as Workflows**, one instance per store, such as `instanceId("backfill", shop)`. Each instance makes 10,000 subrequests by default, and `limits.subrequests` raises it. A backfill from your computer gets `403` once the IP allowlist is enforced.
-- **The allowlist gets ASN `13335` and your countries.** Queue consumers, crons, and Workflows can run in countries placement doesn't cover, so let each kind of job run before you enforce.
+- **Crons run from the deploy that adds them**, and a new one can take 15 minutes to start. Add `triggers.crons` in the deploy for the guide's **Move tokens** step, once each job that calls Shopify has a token. To stop them, deploy `"crons": []`.
+- **Backfills (Prepare) run as Workflows**, one instance per store, such as `instanceId("backfill", shop)`. Each instance makes 10,000 subrequests by default, and `limits.subrequests` raises it. A backfill from your computer gets `403` once the IP allowlist is enforced.
+- **The allowlist (Prepare) gets ASN `13335` and your countries.** Queue consumers, crons, and Workflows can run in countries placement doesn't cover, so let each kind of job run before you enforce.
 - **Rollback.** `npx wrangler rollback --env production` moves the Worker back, not your migrations.
 
 ## What wasn't verified

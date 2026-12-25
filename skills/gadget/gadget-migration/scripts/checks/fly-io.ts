@@ -2,7 +2,7 @@
 import { DOCS, type CheckModule, type Finding, type Repo } from "./types.ts";
 import { keyLine, lineAt, lineOf, parseDockerfile, parseToml } from "./read-config.ts";
 import { dockerfileCmd, dockerfilePath, expandScripts, startOverrideFindings } from "./common.ts";
-import { closing, mask } from "./source-scan.ts";
+import { closing, importsPackage, mask } from "./source-scan.ts";
 
 const GUIDE = `${DOCS}/fly-io`;
 const REF = "references/platforms/fly-io.md";
@@ -89,7 +89,7 @@ function signalHandlers(repo: Repo): SignalUse[] {
 }
 
 function hasWorker(repo: Repo, config: any): boolean {
-  if (repo.sourceFiles().some((f) => /new Worker\s*\(/.test(repo.read(f) ?? "") && /from\s+["']bullmq["']/.test(repo.read(f) ?? ""))) return true;
+  if (repo.sourceFiles().some((f) => /new Worker\s*\(/.test(repo.read(f) ?? "") && importsPackage(repo.read(f) ?? "", "bullmq"))) return true;
   const { groups } = servedGroups(config);
   const processes = config.processes && typeof config.processes === "object" ? config.processes : {};
   return Object.entries(processes).some(([group, command]) => !groups.has(group) && !/supercronic/.test(String(command)));
@@ -391,7 +391,7 @@ function webShutdownFindings(repo: Repo, configs: FlyConfig[], handlers: SignalU
     .filter((f) => f.startsWith("app/"))
     .find((f) => {
       const text = repo.read(f) ?? "";
-      return !/new Worker\s*\(/.test(text) && /new (Queue|IORedis|Redis)\s*\(/.test(text) && /from\s+["'](bullmq|ioredis)["']/.test(text);
+      return !/new Worker\s*\(/.test(text) && /new (Queue|IORedis|Redis)\s*\(/.test(text) && (importsPackage(text, "bullmq") || importsPackage(text, "ioredis"));
     });
   if (!opener) return [];
   if (handlers.some((h) => !h.worker && h.file.startsWith("app/"))) return [];
@@ -424,7 +424,7 @@ function ioredisFindings(repo: Repo): Finding[] {
   const findings: Finding[] = [];
   for (const file of repo.sourceFiles()) {
     const text = repo.read(file) ?? "";
-    if (!/from\s+["']ioredis["']/.test(text)) continue;
+    if (!importsPackage(text, "ioredis")) continue;
     const code = mask(text, false);
     for (const match of code.matchAll(/new (?:IORedis|Redis)\s*\(/g)) {
       const open = match.index! + match[0].length - 1;

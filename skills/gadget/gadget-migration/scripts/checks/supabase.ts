@@ -1,6 +1,7 @@
 // Checks for apps moving to Supabase. references/platforms/supabase.md explains each one.
 import { DOCS, type CheckModule, type Finding, type Repo } from "./types.ts";
 import { keyLine, lineAt, parseToml } from "./read-config.ts";
+import { prismaSchema } from "./common.ts";
 
 const GUIDE = `${DOCS}/supabase`;
 
@@ -352,7 +353,7 @@ function cronFindings(repo: Repo, m: Migrations): Finding[] {
         file: s.file,
         line,
         message: `${name} is scheduled in a migration, so it starts as soon as the migration is applied: in production before the cutover, while Gadget still runs the same job, and on every preview branch and local database.`,
-        fix: "Move cron.schedule calls to a SQL file you run per environment with psql at the cutover's \"Move scheduled work\" step. cron.schedule with the same job name updates the job, so the file is safe to run again.",
+        fix: "Move cron.schedule calls to a SQL file you run per environment with psql in the cutover's Move tokens step. cron.schedule with the same job name updates the job, so the file is safe to run again.",
         docs: `${GUIDE}#cut-over-to-the-new-platform`,
       });
     }
@@ -431,9 +432,7 @@ function connectionFindings(repo: Repo, tables: Map<string, TableState>): Findin
   }
   // the variable the server connects with: Prisma's url, or DATABASE_URL
   if ([...tables.values()].some((t) => t.rls)) {
-    const schemaPath = repo.find(/(^|\/)schema\.prisma$/)[0];
-    const schema = schemaPath ? repo.read(schemaPath) ?? "" : "";
-    const variable = schema.match(/datasource\s+\w+\s*\{[^}]*?\burl\s*=\s*env\(\s*"([^"]+)"\s*\)/)?.[1] ?? "DATABASE_URL";
+    const variable = (prismaSchema(repo)?.text ?? "").match(/datasource\s+\w+\s*\{[^}]*?\burl\s*=\s*env\(\s*"([^"]+)"\s*\)/)?.[1] ?? "DATABASE_URL";
     for (const file of repo.files.filter((f) => ENV_EXAMPLE.test(f))) {
       const text = repo.read(file) ?? "";
       const match = text.match(new RegExp(String.raw`^\s*(?:export\s+)?${variable}\s*=\s*["']?postgres(?:ql)?:\/\/(postgres(?:\.[^:@/\s]+)?)(?::[^@\s]*)?@`, "m"));

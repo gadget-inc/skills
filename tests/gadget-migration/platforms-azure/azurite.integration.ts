@@ -1,6 +1,6 @@
 // Blob Storage uploads and file links from azure.md against Azurite 3.38.0 or later, Microsoft's local Blob
 // Storage. Backs azure/blob-type-header and azure/blob-cors-header. Azurite signs with its published
-// development account key, so the user delegation SAS of the guide's files.server.ts isn't what runs
+// development account key, so the user delegation SAS of azure.md's files.server.ts isn't what runs
 // here; a service SAS with the same permissions and lifetime stands in. Needs Docker.
 // Run with: npm test (from this folder)
 import assert from "node:assert/strict";
@@ -109,7 +109,7 @@ describe("uploads to Blob Storage", { skip }, () => {
 describe("app/routes/files.$.tsx", { skip }, () => {
   it("redirects a public key to a signed URL that works, and refuses keys outside public/", async () => {
     await container.getBlockBlobClient("public/terms.pdf").upload("%PDF-1.7", 8, { blobHTTPHeaders: { blobContentType: "application/pdf" } });
-    // stands in for the guide's files.server.ts: the same 3-hour read URL, signed with Azurite's key
+    // stands in for azure.md's files.server.ts: the same 3-hour read URL, signed with Azurite's key
     writeFileSync(
       join(dir, "app/services/files.server.ts"),
       `import { BlobSASPermissions, BlobServiceClient, generateBlobSASQueryParameters, SASProtocol, StorageSharedKeyCredential } from "@azure/storage-blob";

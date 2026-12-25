@@ -58,10 +58,10 @@ order by c.relname;
 | `prepared statement "s1" does not exist` | Prisma through port `6543` without `pgbouncer=true` | Add it ([Connect to your database](https://docs.gadget.dev/guides/moving-to-another-platform/supabase#connect-to-your-database)) |
 | `connect ENETUNREACH 2600:1f18:...:5432 - Local (:::0)` | The direct connection is IPv6 only and the host has no IPv6 | The shared pooler, or the IPv4 add-on |
 | `curl .../rest/v1/Session?select=shop,accessToken -H "apikey: sb_publishable_..."` returns tokens | A table created as `postgres` got the project's default grants for `anon` | `revoke all on "Session" from anon, authenticated;` ([Rewrite permissions](https://docs.gadget.dev/guides/moving-to-another-platform/supabase#rewrite-permissions-and-shop-tenancy)) |
-| 0 rows for the server, or `[]` from the Data API, and no error | Row-level security is on and no policy names that role | A policy `to app_server`, such as `using (true)` for a table no store owns |
+| 0 rows for the server, or `[]` from the Data API, and no error | Row-level security is on and no policy names that role, or the transaction never set `app.shop_id` | A policy `to app_server`, such as `using (true)` for a table no store owns, or `set_config('app.shop_id', ...)` in the same transaction |
 | A view returns every store's rows while `app.shop_id` is one store | The view runs as `postgres`, which has `BYPASSRLS` | `with (security_invoker = true)` |
 | `permission denied for table audit_log` as `app_server` | The table was created before the default privileges migration, or by another role | `grant select, insert, update, delete on audit_log to app_server;` |
-| `relation "pgmq.q_external" does not exist` | The queue was made in the dashboard of another environment or branch | `select pgmq.create('external');` in a migration |
+| `relation "pgmq.q_external" does not exist` | No migration creates the queue, or it was made in the dashboard of another environment or branch | `select pgmq.create('external');` in a migration |
 | `permission denied for table q_reports`, or `permission denied for sequence q_external_msg_id_seq` from `pgmq.metrics` | A queue created after the grants, with no default privileges; or no grant on pgmq's sequences | The queue migration below |
 | `succeeded` and `1 row` in `cron.job_run_details` while nothing happened | `net.http_post` only queues the request. `net._http_response` has `Could not connect to server` | Queue a pgmq message instead ([Replace scheduled actions](https://docs.gadget.dev/guides/moving-to-another-platform/supabase#replace-scheduled-actions)) |
 | A message with `read_ct` 2 while its first run is still going | Its visibility timeout ended mid-job | Renew it while the job runs, as the worker below does |
@@ -117,10 +117,11 @@ create index widget_embedding_idx on widget using hnsw (embedding vector_cosine_
 alter table audit_log enable row level security;
 alter table widget enable row level security;
 revoke all on audit_log, widget from anon, authenticated;
+-- with no store set, both match nothing: 0 rows and no error
 create policy audit_log_shop_isolation on audit_log to app_server
-  using (shop_id = current_setting('app.shop_id')::bigint);
+  using (shop_id = nullif(current_setting('app.shop_id', true), '')::bigint);
 create policy widget_shop_isolation on widget to app_server
-  using (shop_id = current_setting('app.shop_id')::bigint);
+  using (shop_id = nullif(current_setting('app.shop_id', true), '')::bigint);
 -- security_invoker applies app_server's policies instead of those of the owner, postgres
 create view widget_count_by_shop with (security_invoker = true) as
   select shop_id, count(*) as widgets from widget group by shop_id;
@@ -143,18 +144,20 @@ REVOKE ALL ON "Session" FROM anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON "Session" TO app_server;
 ```
 
-Cron jobs go in a file you run per environment at the cutover, not in a migration. `cron.schedule` with an existing name replaces that job, so running the file twice leaves two jobs, not four:
+Cron jobs go in a file you run per environment at the cutover, not in a migration. `cron.schedule` with an existing name replaces that job, so running the file twice leaves three jobs, not six:
 
 ```sql
 -- in supabase/cron/schedule.sql
 -- run with: psql "$DIRECT_DATABASE_URL" -f supabase/cron/schedule.sql
--- one message a night; the worker retries it, which pg_cron never does
-select cron.schedule('enqueue-prune-audit-logs', '0 2 * * *', $$ select pgmq.send('scheduled', '{"job": "pruneAuditLogs"}') $$);
+-- SQL-only work runs as postgres, which skips row-level security. As app_server with no store set, this delete finds 0 rows
+select cron.schedule('prune-audit-logs', '0 2 * * *', $$ delete from audit_log where created_at < now() - interval '90 days' $$);
+-- work that needs your code: one message an hour; the worker retries it, which pg_cron never does
+select cron.schedule('enqueue-reconcile-shops', '0 * * * *', $$ select pgmq.send('scheduled', '{"job": "reconcileShops"}') $$);
 -- pg_cron keeps a row per run forever
 select cron.schedule('prune-cron-history', '30 3 * * *', $$ delete from cron.job_run_details where end_time < now() - interval '7 days' $$);
 ```
 
-pg_cron's one copy at a time then covers only the `pgmq.send`, and a second worker can read the next message while a long run still goes. Take the transaction-level advisory lock from [background-jobs.md](../background-jobs.md#scheduled-actions) in the handler that reads `scheduled`.
+pg_cron's one copy at a time covers only the `pgmq.send`. The worker below reads `scheduled` one message at a time, but two workers, as during a deploy, can still run the same job at once. Take the transaction-level advisory lock from [background-jobs.md](../background-jobs.md#scheduled-actions) in the handler, and have it loop over the stores, setting `app.shop_id` for each.
 
 ### Set the server role's password per environment
 
@@ -193,7 +196,7 @@ console.log(`DATABASE_URL=${url}`);
 
 ### A pgmq worker that drains on deploy
 
-The guide's loop has no shutdown and hides each message for 15 minutes, so a crashed worker's message waits that long. This worker hides a message for 60 seconds and renews the timeout while the job runs, so the 12-minute action is never read twice, and a killed worker's message comes back within a minute. Like pgmq itself, it has no per-store limit or dedupe. With node-postgres:
+The guide's loop has no shutdown and hides each message for 15 minutes, so a crashed worker's message waits that long. It uses the same retry delays. This worker hides a message for 60 seconds and renews the timeout while the job runs, so the 12-minute action is never read twice, and a killed worker's message comes back within a minute. Like pgmq itself, it has no per-store limit or dedupe. With node-postgres:
 
 ```typescript
 // in app/queue/pgmq-worker.server.ts
@@ -239,15 +242,26 @@ export function startWorker<T>(pool: Pool, queue: string, handle: (message: T) =
 import pg from "pg";
 import { startWorker } from "./queue/pgmq-worker.server";
 import { notifyExternalSystem } from "./services/external.server";
+import { reconcileShops } from "./services/reconcile.server";
+
+// the jobs supabase/cron/schedule.sql names in its messages
+const SCHEDULED: Record<string, () => Promise<void>> = { reconcileShops };
 
 // app_server through the transaction pooler is fine: every call is one statement
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 4 });
-const worker = startWorker<{ orderId: string }>(pool, "external", (m) => notifyExternalSystem(m.orderId), { concurrency: 2 });
+const workers = [
+  startWorker<{ orderId: string }>(pool, "external", (m) => notifyExternalSystem(m.orderId), { concurrency: 2 }),
+  // 5 attempts, like Gadget's scheduler
+  startWorker<{ job: string }>(pool, "scheduled", async (m) => {
+    if (!SCHEDULED[m.job]) throw new Error(`no handler for ${m.job}`);
+    await SCHEDULED[m.job]();
+  }, { maxAttempts: 5 }),
+];
 
 let closing: Promise<void> | undefined;
 const shutdown = (signal: string) => (closing ??= (async () => {
   console.log(`${signal}: reading no new messages, exiting after the running ones finish`);
-  await worker.stop();
+  await Promise.all(workers.map((w) => w.stop()));
   await pool.end();
   process.exit(0);
 })());
@@ -289,11 +303,11 @@ process.exit(missing.length || unconfirmed.length ? 1 : 0);
 
 ## Cutover
 
-The order in [cutover.md](../cutover.md) and the guide's [cutover section](https://docs.gadget.dev/guides/moving-to-another-platform/supabase#cut-over-to-the-new-platform) holds. On Supabase:
+The order in [cutover.md](../cutover.md) and the guide's [cutover section](https://docs.gadget.dev/guides/moving-to-another-platform/supabase#cut-over-to-the-new-platform) holds. The bold names are the main guide's steps. On Supabase:
 
-- **Before the day:** `supabase db push --remote` creates the tables, queues, and role, and starts nothing. Run `scripts/set-role-password.ts` in production, deploy the server and workers, and run `scripts/data-api-exposure.sql`, which should print no rows.
-- **Load your custom models:** check that the Spend Cap lets the disk grow and raise the disk. Give Data export's **PostgreSQL database** destination the session pooler URL and the export role from [data-export.md](../data-export.md#to-a-postgresql-database), or use a ZIP or S3 if the network restrictions block it. Run the load over the direct URL or the session pooler, never port `6543`, from an address you add to the network restrictions and remove afterward.
-- **Move scheduled work:** run `supabase/cron/schedule.sql` in production in the same minute you turn off Gadget's scheduler triggers, then check `select jobname, schedule, active from cron.job;`. To roll back, `select cron.unschedule('enqueue-prune-audit-logs');` before Gadget's scheduler runs again, or both apps run the job.
+- **Prepare, before the day:** `supabase db push --remote` creates the tables, queues, and role, and starts nothing. Run `scripts/set-role-password.ts` in production, deploy the server and workers, and run `scripts/data-api-exposure.sql`, which should print no rows.
+- **Prepare, loading your custom models:** check that the Spend Cap lets the disk grow and raise the disk. Create the export role from [data-export.md](../data-export.md#to-a-postgresql-database) on the `postgres` database, and give Data export's **PostgreSQL database** destination the session pooler URL, `postgresql://gadget_export.<project-ref>:<password>@<pooler host>:5432/postgres?sslmode=require`. Supabase signs its certificates with its own CA, so download the certificate from **SSL Configuration** in the project's [database settings](https://supabase.com/docs/guides/platform/ssl-enforcement) and paste it under **Custom TLS certificate authority**. Without it, **Test connection** fails. Use a ZIP or S3 if the network restrictions block the export. Run the load over the direct URL or the session pooler, never port `6543`, from an address you add to the network restrictions and remove afterward.
+- **Move tokens, turning on schedules:** run `supabase/cron/schedule.sql` in production as `postgres` once the jobs that call Shopify have a token, with Gadget's scheduler triggers already off, then check `select jobname, schedule, active from cron.job;`. To roll back, run `select cron.unschedule('prune-audit-logs');`, and the same for `enqueue-reconcile-shops`, before Gadget's scheduler runs again, or both apps run the jobs.
 - **Deploys during the move:** give the worker a drain time above your longest job, 12 minutes for the action that runs that long. Messages stay in pgmq through a deploy, and a killed worker's message is read again within the 60-second timeout.
 
 ## What wasn't verified

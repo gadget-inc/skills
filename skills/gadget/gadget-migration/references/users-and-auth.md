@@ -78,7 +78,7 @@ await clerkClient.users.createUser({
 });
 ```
 
-Clerk assigns its own id and keeps Gadget's in `externalId`. Email addresses created through the Backend API count as verified. The Backend API allows 1,000 requests per 10 seconds in production and 100 in development, so pace the loop.
+Clerk assigns its own id and keeps Gadget's in `externalId`. Email addresses created through the Backend API count as verified. The Backend API allows [2,000 requests per 10 seconds](https://clerk.com/docs/guides/how-clerk-works/system-limits) in production and 100 in development, so pace the loop.
 
 ### Auth0
 

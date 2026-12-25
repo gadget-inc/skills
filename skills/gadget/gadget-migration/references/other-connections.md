@@ -59,19 +59,33 @@ await api.document.findMany({
 });
 ```
 
-In Postgres this is pgvector. Its `<=>` operator returns cosine distance, which is 1 minus the similarity, so the threshold flips:
+In Postgres this is pgvector. Its `<=>` operator returns cosine distance, which is 1 minus the similarity, so the closest rows have the smallest value:
 
 ```sql
 -- in db/queries/similar_documents.sql
-select id, body, 1 - (embedding <=> $1::vector) as similarity
-from document
-where shop_id = $2
-  and 1 - (embedding <=> $1::vector) > 0.8
-order by embedding <=> $1::vector
-limit 5;
+with nearest as materialized (
+  select id, body, embedding <=> $1::vector as distance
+  from document
+  where shop_id = $2
+  order by embedding <=> $1::vector
+  limit 5
+)
+select id, body, 1 - distance as similarity
+from nearest
+where 1 - distance > 0.8
+order by distance;
 ```
 
-`cosineSimilarityTo` returned the most similar first. `order by embedding <=> $1` does the same, because the smallest distance is the highest similarity. A filter with `lessThan` flips the same way, and `l2Distance` maps to the `<->` operator with no flip.
+An HNSW index doesn't know about `shop_id`. It finds the closest 40 or so rows across every store, and Postgres then drops the other stores' rows, so a small store gets fewer than 5 results, or none. In a test with 100,000 rows, a store with 3,000 of them got 1.2 results on average. Turn on [iterative scans](https://github.com/pgvector/pgvector/tree/v0.8.7#iterative-index-scans) in the same transaction, before the query, so the index keeps looking until it has 5:
+
+```sql
+-- run first, in the same transaction. Needs pgvector 0.8 or later; from 1.0 it's on by default
+select set_config('hnsw.iterative_scan', 'strict_order', true);
+```
+
+With it, the same store got all 5. The scan still stops after `hnsw.max_scan_tuples`, 20,000 by default, so check the smallest store you have. The threshold sits outside the inner query so that a search with few close matches doesn't scan that far every time. Row-level security also filters after the index, so it needs the same setting.
+
+`cosineSimilarityTo` returned the most similar first. `order by embedding <=> $1` does the same, because the smallest distance is the highest similarity. A `lessThan` filter goes in the inner query instead, as `1 - (embedding <=> $1::vector) < 0.8`, and `l2Distance` maps to the `<->` operator with no flip.
 
 ### ❌ Ordering by similarity descending
 
@@ -127,6 +141,7 @@ Copy the DSN from the Sentry project's settings, since it is the same project. E
 
 - **Going live on no OpenAI key.** The managed key was Gadget's. Nothing fails until the first request in production.
 - **Keeping the similarity threshold but flipping nothing.** `embedding <=> $1 > 0.8` keeps the least similar rows.
+- **Filtering a vector search by store without iterative scans.** Small stores get too few results, and nothing fails.
 - **Choosing a sign-in provider without dynamic client registration** for a ChatGPT app. The connection fails at the first step.
 - **Initializing Sentry after other imports.** Errors are reported, but requests and queries are not traced.
 

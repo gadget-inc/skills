@@ -50,7 +50,7 @@ describe("the scheduled job on an RDS-like master user", { skip: !hasImage(IMAGE
     // the table and the policy a migration from shop-tenancy.md creates, owned by the master user
     await master.query("create table audit_log (id bigserial primary key, shop_id bigint not null, created_at timestamptz not null)");
     await master.query("alter table audit_log enable row level security");
-    await master.query("create policy audit_log_shop_isolation on audit_log using (shop_id = current_setting('app.shop_id')::bigint)");
+    await master.query("create policy audit_log_shop_isolation on audit_log using (shop_id = nullif(current_setting('app.shop_id', true), '')::bigint)");
     await master.query(GUIDE_ROLE_SQL);
     await master.query(block("aws.md", "prisma/migrations/<timestamp>_schedule_run/migration.sql"));
 
@@ -85,7 +85,9 @@ describe("the scheduled job on an RDS-like master user", { skip: !hasImage(IMAGE
     const app = new pg.Client({ connectionString: url("app_user", "a-long-random-password") });
     await app.connect();
     try {
-      await assert.rejects(app.query("delete from audit_log where created_at < now() - interval '90 days'"), /unrecognized configuration parameter "app\.shop_id"/);
+      await master.query("insert into audit_log (shop_id, created_at) values (1, now() - interval '91 days')");
+      assert.equal((await app.query("delete from audit_log where created_at < now() - interval '90 days'")).rowCount, 0); // no error either
+      assert.equal((await master.query("delete from audit_log")).rowCount, 1);
     } finally {
       await app.end();
     }

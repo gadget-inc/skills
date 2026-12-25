@@ -16,7 +16,7 @@ create table widget (
 alter table audit_log enable row level security;
 
 create policy audit_log_shop_isolation on audit_log
-  using (shop_id = current_setting('app.shop_id')::bigint);
+  using (shop_id = nullif(current_setting('app.shop_id', true), '')::bigint);
 
 create view audit_log_count_by_shop as
   select shop_id, count(*) as events from audit_log group by shop_id;

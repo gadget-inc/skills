@@ -41,6 +41,39 @@ describe("parseJsoncWithLines", () => {
   });
 });
 
+describe("cloudflare/vite-plugin-v2", () => {
+  const check = (range: string, files: Record<string, string> = { "wrangler.jsonc": "{}" }) => {
+    const dir = tempDir();
+    write(dir, "package.json", JSON.stringify({ devDependencies: { "@cloudflare/vite-plugin": range } }, null, 2));
+    for (const [path, text] of Object.entries(files)) write(dir, path, text);
+    return cloudflareFindings(dir).filter((f) => f.id === "cloudflare/vite-plugin-v2");
+  };
+  const lock = (version: string) => ({ "wrangler.jsonc": "{}", "package-lock.json": JSON.stringify({ packages: { "node_modules/@cloudflare/vite-plugin": { version } } }) });
+
+  it("reports version 2 or later, and ranges that can install it, beside a Wrangler configuration file", () => {
+    for (const range of ["latest", "*", "2", "^2.0.0", "2.2.3", "~2.1", "3.0.0-beta.1", ">=1.0.0", ">1", "^1.0.0 || ^2.0.0"]) assert.deepEqual(check(range).map(where), ["cloudflare/vite-plugin-v2 package.json:3"], range);
+    const [finding] = check("^2.2.3", { "wrangler.toml": 'name = "app"\n' });
+    assert.equal(finding.severity, "error");
+    assert.equal(finding.error, "Found `wrangler.toml` but no `cloudflare.config.ts`.");
+    assert.match(finding.fix, /@cloudflare\/vite-plugin@\^1.*npx cf migrate/);
+    assert.match(check("^1.0.0", lock("2.2.3"))[0].message, /installed @cloudflare\/vite-plugin 2\.2\.3/);
+  });
+
+  it("says nothing for version 1, or an app that moved to cloudflare.config.ts", () => {
+    for (const range of ["1", "^1", "^1.68.0", "~1.70.0", "1.72.4", ">=1.0.0 <2.0.0", "<2", "workspace:*"]) assert.deepEqual(check(range), [], range);
+    assert.deepEqual(check("^1.0.0", lock("1.72.4")), []);
+    assert.deepEqual(check("latest", { "cloudflare.config.ts": "export default {};\n" }), []);
+    assert.deepEqual(check("latest", { "wrangler.jsonc": "{}", "cloudflare.config.ts": "export default {};\n" }), []);
+  });
+
+  it("passes the version the reference installs", () => {
+    const reference = readFileSync(fileURLToPath(new URL("../../skills/gadget/gadget-migration/references/platforms/cloudflare.md", import.meta.url)), "utf8");
+    const range = /npm install --save-dev @cloudflare\/vite-plugin@(\S+) wrangler/.exec(reference)?.[1];
+    assert.ok(range);
+    assert.deepEqual(check(range), []);
+  });
+});
+
 describe("Cloudflare checks on cloudflare-bad", () => {
   const findings = cloudflareFindings(fixture("cloudflare-bad"));
   const expected: [string, "error" | "warning" | "manual", string, number][] = [
@@ -97,6 +130,15 @@ describe("Cloudflare checks on cloudflare-bad", () => {
     );
     assert.equal(findings.find((f) => f.id === "cloudflare/build-env-mismatch" && f.line === 7)?.error, "No bindings found.");
     assert.equal(text("cloudflare/types-without-env"), "error TS18048: 'env.HYPERDRIVE' is possibly 'undefined'.");
+  });
+
+  it("points an advisory lock at the reference that defines ShopGate", () => {
+    const dir = tempDir();
+    write(dir, "wrangler.jsonc", JSON.stringify({ name: "app", d1_databases: [{ binding: "DB", database_name: "app", migrations_dir: "migrations" }] }));
+    write(dir, "migrations/1_lock.sql", "select pg_try_advisory_xact_lock(1);\n");
+    const lock = cloudflareFindings(dir).find((f) => f.id === "cloudflare/d1-postgres-sql")!;
+    assert.match(lock.fix, /the ShopGate Durable Object in references\/platforms\/cloudflare\.md/);
+    assert.match(block("cloudflare.md", "workers/shop-gate.ts"), /export class ShopGate/);
   });
 
   it("drops the common findings Workers make moot", () => {

@@ -1,10 +1,12 @@
 // Checks for apps moving to Render. references/platforms/render.md explains each one.
 import { DOCS, type CheckModule, type Finding, type Repo } from "./types.ts";
 import { keyLine, lineAt, lineOf, parseYaml } from "./read-config.ts";
-import { dockerfileCmd, dockerfilePath, expandScripts, startOverrideFindings } from "./common.ts";
+import { dockerfileCmd, dockerfilePath, expandScripts, prismaSchema, startOverrideFindings } from "./common.ts";
 
 const GUIDE = `${DOCS}/render`;
+const REF = "references/platforms/render.md";
 const FILE = "render.yaml";
+const OTHER_FILE = "render.yml";
 const QUEUE_LIBRARIES = ["bullmq", "bull", "bee-queue"];
 const MIGRATES = /migrate\s+deploy|db\s+push|migrate:deploy/;
 // Prisma Migrate's session-level advisory lock, which a transaction-mode pool keeps after Prisma disconnects
@@ -63,9 +65,7 @@ function startCommand(repo: Repo, r: Resource): { command: string; key?: string 
 
 // The variables the Prisma datasource reads its url and directUrl from.
 export function prismaUrls(repo: Repo): { url?: string; directUrl?: string } {
-  const path = repo.find(/(^|\/)schema\.prisma$/)[0];
-  const schema = path ? (repo.read(path) ?? "") : "";
-  const datasource = schema.match(/datasource\s+\w+\s*\{([^}]*)\}/)?.[1] ?? "";
+  const datasource = (prismaSchema(repo)?.text ?? "").match(/datasource\s+\w+\s*\{([^}]*)\}/)?.[1] ?? "";
   return {
     url: datasource.match(/(?:^|\n)\s*url\s*=\s*env\(\s*"([^"]+)"\s*\)/)?.[1],
     directUrl: datasource.match(/directUrl\s*=\s*env\(\s*"([^"]+)"\s*\)/)?.[1],
@@ -281,7 +281,7 @@ function blueprintFindings(repo: Repo, doc: any): Finding[] {
           file,
           line: lineAt(sql, match.index!),
           message: `${table(match[1])} has row-level security, and the app's ${appVar} comes from fromDatabase, which connects as the database's own user. That user runs the migrations, so it owns the table and skips its policies: a query with no store set returns every store's rows.`,
-          fix: `Connect the web service and worker as a role you create with create user, with grants and alter default privileges, and put its URL in a dashboard environment group. Keep DIRECT_DATABASE_URL on the default user for migrations. Forcing row-level security on ${table(match[1])} instead also applies the policies to the default user, but then data migrations and the load script fail with unrecognized configuration parameter "app.shop_id", or invalid input syntax for type bigint: "" on a reused connection.`,
+          fix: `Connect the web service and worker as a role you create with create user, with grants and alter default privileges, and put its URL in a dashboard environment group. Keep DIRECT_DATABASE_URL on the default user for migrations. Forcing row-level security on ${table(match[1])} instead also applies the policies to the default user, but then data migrations and the load script, which set no store, read and change 0 rows, and their inserts fail with new row violates row-level security policy.`,
           docs: `${GUIDE}#rewrite-permissions-and-shop-tenancy`,
         });
       }
@@ -322,7 +322,7 @@ function blueprintFindings(repo: Repo, doc: any): Finding[] {
       severity: "manual",
       line: cron.line,
       message: `Cron job ${name(cron)} starts running on its schedule ("${cron.node.schedule}") as soon as a Blueprint sync creates it, while Gadget's scheduled action still runs.`,
-      fix: "Add the cron job to render.yaml and sync it in the cutover's Move scheduled work step, in the same hour you turn off Gadget's scheduler trigger.",
+      fix: "Add the cron job to render.yaml and sync it in the cutover's Move tokens step, in the same hour you turn off Gadget's scheduler trigger.",
       docs: `${GUIDE}#cut-over-to-the-new-platform`,
     });
   }
@@ -384,9 +384,9 @@ function workflowFindings(repo: Repo): Finding[] {
       severity: "warning",
       file,
       line: lineOf(text, /\.startTask\s*\(/),
-      message: "This starts Render Workflows runs directly. Render rejects starts above the workspace's per-minute limit, which depends on its plan (https://render.com/docs/workflows-limits#api-rate-limits), with a 429 instead of queuing them, and nothing here retries them.",
+      message: "This starts Render Workflows runs directly. Render rejects starts above the workspace's limit, 50 a minute on Hobby and 150 a second on Pro or higher (https://render.com/docs/workflows-limits#api-rate-limits), with a 429 instead of queuing them, and nothing here retries them.",
       error: "Failed to run task:",
-      fix: "Start each run from a queued job with retries and a rate limit below your workspace's start limit, and copy the task slug from the task's page in the Render Dashboard.",
+      fix: `Start each run from a queued job with retries and a rate limit below your workspace's start limit, as in "Start Workflows runs under the start limit" in ${REF}, and copy the task slug from the task's page in the Render Dashboard.`,
       docs: `${GUIDE}#run-long-actions-as-workflows-tasks`,
     });
   }
@@ -396,11 +396,24 @@ function workflowFindings(repo: Repo): Finding[] {
 export const render: CheckModule = {
   platform: "render",
   title: "Render",
-  detect: (repo) => repo.exists(FILE) || "@renderinc/sdk" in repo.dependencies(),
+  detect: (repo) => repo.exists(FILE) || repo.exists(OTHER_FILE) || "@renderinc/sdk" in repo.dependencies(),
   run: (repo) => {
     const findings = workflowFindings(repo);
     const text = repo.read(FILE);
-    if (text === null) return findings;
+    if (text === null) {
+      if (!repo.exists(OTHER_FILE)) return findings;
+      return [
+        ...findings,
+        {
+          id: "render/blueprint-unreadable",
+          severity: "manual",
+          file: OTHER_FILE,
+          message: "This Blueprint is named render.yml. Render looks for render.yaml unless you set another Blueprint Path in the dashboard, and this script reads only render.yaml, so none of its Render checks ran.",
+          fix: "Rename it to render.yaml and run preflight again. If a Blueprint already uses this file, change its Blueprint Path too.",
+          docs: `${GUIDE}#set-up-development-and-deploys`,
+        },
+      ];
+    }
     let doc: any;
     try {
       doc = parseYaml(text);
@@ -412,7 +425,7 @@ export const render: CheckModule = {
           severity: "manual",
           file: FILE,
           message: `render.yaml couldn't be read by this script (${(error as Error).message}), so none of its Render checks ran.`,
-          fix: "Validate it against https://render.com/schema/render.yaml.json, or with render blueprints validate render.yaml when you're logged in, then check the rows of the Checks to run table in references/platforms/render.md by hand.",
+          fix: `Validate it against https://render.com/schema/render.yaml.json, or with render blueprints validate render.yaml when you're logged in, then check the rows of the Checks to run table in ${REF} by hand.`,
           docs: `${GUIDE}#set-up-development-and-deploys`,
         },
       ];

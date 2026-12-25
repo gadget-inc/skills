@@ -57,13 +57,13 @@ Each option on a read hook has a counterpart in the query:
 | `search` | [search.md](search.md) |
 | `live: true` | [realtime.md](realtime.md) |
 
-A loader returns JSON, so a `Date` or `Decimal` from Prisma reaches the component as a string or loses precision unless you convert it.
+On React Router 7, a `Date` or a `BigInt` in the object a loader returns reaches the component as it is. A Prisma `Decimal` arrives as a plain object that React can't render, so return `price.toString()`. `Response.json()` is plain JSON: it turns dates into strings and throws on a `BigInt`.
 
 ### Three things Gadget did on every read
 
 A query that maps each option one to one still returns different records, because Gadget did three things that aren't database defaults. They hold for the hooks and for `findMany` calls in actions, through `api.<model>` or `api.internal.<model>`:
 
-- **`notEquals` also matched records where the field is null.** SQL's `<>` and Prisma's `not` skip them. Use `is distinct from` in SQL, or add `{ status: null }` in an `OR` in Prisma.
+- **`notEquals` and `notIn` also matched records where the field is null.** SQL's `<>` and `not in`, and Prisma's `not` and `notIn`, skip them. Use `is distinct from` for one value, add `or status is null` for a list, or add `{ status: null }` in an `OR` in Prisma.
 - **Gadget sorted by `id` when no sort was passed, and added `id` as the last sort key otherwise.** Without it, Postgres returns rows in no fixed order, and rows that tie on the sort key in any order, so a paged loop can read one row twice and skip another. End the `order by` with `id`.
 - **`findMany` returned 50 records unless `first` was passed.** Add `take: 50` or `limit 50` where the code relied on it.
 
@@ -124,7 +124,7 @@ Gadget's hooks returned `{ data, fetching, error }`, and an action's validation 
 | `Provider` from `@gadgetinc/react-shopify-app-bridge` | The template's `AppProvider` from `@shopify/shopify-app-react-router/react`, which takes the app's `apiKey` and loads App Bridge and Polaris |
 | `useGadget()` | `isAuthenticated`, `loading`, and `canAuth` go away: a route under `app.tsx` only renders after `authenticate.admin` passed in its loader. `appBridge` becomes the global `shopify` object, or `useAppBridge()` from `@shopify/app-bridge-react` |
 | `Provider` from `@gadgetinc/react` | Nothing. Loaders need no client provider |
-| `useFindOne`, `useFindFirst`, `useFindBy`, `useMaybeFindOne`, `useMaybeFindFirst`, `useFindMany` | Loaders. The `Maybe` hooks returned `null` for a missing record and the others threw, which is `findUnique` against `findUniqueOrThrow` in Prisma |
+| `useFindOne`, `useFindFirst`, `useFindBy`, `useMaybeFindOne`, `useMaybeFindFirst`, `useFindMany` | Loaders. The `Maybe` hooks returned `null` for a missing record and the others returned an error, which is `findUnique` against `findUniqueOrThrow` in Prisma |
 | `useGet` on a singleton such as `api.currentSession` | The session your loader already has |
 | `useView` and `api.view` | A SQL query in a loader ([computed-views.md](computed-views.md)) |
 | `context.api`, `context.session`, `context.gadgetConfig` in React Router or Remix loaders | Your data access functions and your sign-in provider's session. These came from Gadget's server ([non-shopify-apps.md](non-shopify-apps.md)) |
@@ -157,7 +157,7 @@ Search `web/` for `gadgetConfig` and `GADGET_` to find them.
 The same client runs in places a search of `web/` misses. Each one stops working when the Gadget app is gone:
 
 - **Theme and storefront code** that loads `https://my-app.gadget.app/api/client/web.min.js` in a script tag, or calls the app's GraphQL API directly.
-- **Shopify extensions** that use `@gadgetinc/shopify-extensions` ([shopify-signatures.md](shopify-signatures.md) covers verifying their session tokens).
+- **Shopify extensions** that use `@gadgetinc/shopify-extensions` ([shopify-signatures.md](shopify-signatures.md#checkout-and-customer-account-extension-tokens) covers verifying their tokens, which differ from the admin's).
 - **Other apps and scripts** that install `@gadget-client/my-app` and call the API with an API key.
 
 List the API keys in the production environment's settings to see who else calls the app.

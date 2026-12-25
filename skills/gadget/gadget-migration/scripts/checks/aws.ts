@@ -308,7 +308,7 @@ function startFindings(repo: Repo, defs: TaskDef[], findings: Finding[]) {
           file: def.file,
           line: lineOfContainer(c, "command"),
           message: `${def.family} starts with "${c.command}", which runs "${runs}". Every task migrates when it starts, so a scale-out to 60 tasks runs your migrations 60 times, and each new task waits for them before it answers Shopify.`,
-          fix: "Start the container with npm run start, or npm run worker, and run migrations once per deploy as a task of their own before the services update.",
+          fix: "Start the container with npm run start, or node build/worker.js for the worker, and run migrations once per deploy as a task of their own before the services update.",
           docs: `${GUIDE}#run-migrations-once-per-deploy`,
         });
       }
@@ -379,7 +379,7 @@ function ownerFindings(repo: Repo, defs: TaskDef[], commands: Aws[], findings: F
       line: lineOfContainer(migration, "secrets"),
       message: `The migration reads ${migrationVar} from the secret ${secret!.replace(/^.*:secret:/, "")}, and ${who}, so the services connect as the master user that runs migrations and owns the tables. Postgres skips row-level security for a table's owner, so the policies on ${tables.join(", ")} (${unforced[0].file}) never apply to them.`,
       error: "a query with no store set returns every store's rows",
-      fix: `Give the migration task definition a secret of its own, such as my-app/migrate-database-url, with the postgres URL, and put the URL of an app_user you create with SQL in the services' secret. Then check once as app_user that a query without app.shop_id set fails with unrecognized configuration parameter "app.shop_id" on a fresh connection, or invalid input syntax for type bigint: "" on a reused one, or run scripts/db-check.sql as it.`,
+      fix: `Give the migration task definition a secret of its own, such as my-app/migrate-database-url, with the postgres URL, and put the URL of an app_user you create with SQL in the services' secret. Then check once as app_user that a query without app.shop_id set returns 0 rows, or run scripts/db-check.sql as it.`,
       docs: `${GUIDE}#rewrite-permissions-and-shop-tenancy`,
     });
   }
@@ -644,7 +644,7 @@ function schedulerFindings(commands: Aws[], findings: Finding[]) {
         line: c.line,
         message: update
           ? `This updates ${name} without ${missing.map((m) => `--${m}`).join(", ")}. update-schedule replaces the whole schedule, so the CLI refuses it, and turning on a schedule you created disabled means sending its whole definition again.`
-          : `This creates ${name} without --flexible-time-window, which has no default, so the CLI refuses it at the cutover step where you create schedules.`,
+          : `This creates ${name} without --flexible-time-window, which has no default, so the CLI refuses it in the cutover's Move tokens step, where you turn on schedules.`,
         error: `the following arguments are required: ${missing.map((m) => `--${m}`).join(", ")}`,
         fix: update ? "Send the schedule's expression, time zone, --flexible-time-window Mode=OFF, and --target with the state, as the create command did." : "Add --flexible-time-window Mode=OFF, which sends each run at its scheduled minute.",
         docs: `${GUIDE}#replace-scheduled-actions`,
@@ -658,7 +658,7 @@ function schedulerFindings(commands: Aws[], findings: Finding[]) {
         file: c.file,
         line: c.line,
         message: `${name} runs as soon as it exists, so a script run before the cutover makes it run in both apps until Gadget's scheduler stops.`,
-        fix: "Run this in the cutover's Move scheduled work step, or create it with --state DISABLED and send the whole definition with update-schedule --state ENABLED then.",
+        fix: "Run this in the cutover's Move tokens step, or create it with --state DISABLED and send the whole definition with update-schedule --state ENABLED then.",
         docs: `${GUIDE}#cut-over-to-the-new-platform`,
       });
     }

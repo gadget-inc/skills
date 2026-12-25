@@ -1,8 +1,9 @@
 // Builds and serves Shopify's React Router app on the Workers runtime with the files from
-// references/platforms/cloudflare.md: workers/app.ts, app/entry.server.tsx, vite.config.ts, wrangler.jsonc,
-// and app/services/files.server.ts. app-fixture/ holds the rest of the app: the guide's withDb,
-// workerSessionStorage, ShopGate, ProcessWebhook, ReconcileShop, and queue consumer, a PruneAuditLogs
-// Workflow, and services that record what ran in Postgres. Routes under app/routes/test.* exist only here.
+// references/platforms/cloudflare.md: workers/app.ts with ShopGate, the queue consumer, and the three
+// Workflows it exports, app/entry.server.tsx, vite.config.ts, wrangler.jsonc, and
+// app/services/files.server.ts. app-fixture/ holds the rest of the app: the guide's withDb and
+// workerSessionStorage, and services that record what ran in Postgres. Routes under app/routes/test.*
+// exist only here.
 //
 // Needs DATABASE_URL for a Postgres superuser with a password, because Hyperdrive's local connection
 // string must have one. Without it, only the typecheck, build, and dry-run tests run.
@@ -29,7 +30,18 @@ const ACCOUNT_ID = "0123456789abcdef0123456789abcdef";
 const env = { ...process.env, WRANGLER_SEND_METRICS: "false", NO_COLOR: "1", FORCE_COLOR: "0" };
 
 // the reference's files, written over a copy of app-fixture
-const FROM_REFERENCE = ["workers/app.ts", "app/entry.server.tsx", "vite.config.ts", "wrangler.jsonc", "app/services/files.server.ts"];
+const FROM_REFERENCE = [
+  "workers/app.ts",
+  "workers/shop-gate.ts",
+  "workers/external-consumer.ts",
+  "workers/workflows/process-webhook.ts",
+  "workers/workflows/reconcile-shop.ts",
+  "workers/workflows/prune-audit-logs.ts",
+  "app/entry.server.tsx",
+  "vite.config.ts",
+  "wrangler.jsonc",
+  "app/services/files.server.ts",
+];
 
 function sh(command: string, args: string[], extraEnv: Record<string, string> = {}) {
   const result = spawnSync(command, args, { cwd: app, env: { ...env, ...extraEnv }, encoding: "utf8", timeout: 300_000 });

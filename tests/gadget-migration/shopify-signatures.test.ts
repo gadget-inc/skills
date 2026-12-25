@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   verifyAppProxySignature,
+  verifyExtensionToken,
   verifyQueryHmac,
   verifySessionToken,
   verifyWebhook,
@@ -50,9 +51,29 @@ describe("verifyWebhook", () => {
     assert.equal(await verifyWebhook(encode(body), signedWithOld, ["new-secret"]), false);
   });
 
-  it("returns false instead of throwing when the secret is empty", async () => {
-    assert.equal(await verifyWebhook(encode(body), header, ""), false);
+  it("skips an empty secret in a list", async () => {
     assert.equal(await verifyWebhook(encode(body), header, ["", SECRET]), true);
+    assert.equal(await verifyWebhook(encode(body), header, [undefined as unknown as string, SECRET]), true);
+  });
+});
+
+describe("a missing client secret or client ID", () => {
+  const token = { clientId: "client-id-123", secrets: SECRET };
+
+  it("throws in every function, instead of answering like a bad signature", async () => {
+    for (const secrets of ["", [], [""], undefined as unknown as string]) {
+      const message = /client secret is missing.*SHOPIFY_API_SECRET/;
+      await assert.rejects(verifyWebhook(encode("{}"), sign("{}", "x", "base64"), secrets), message);
+      await assert.rejects(verifyWebhook(encode("{}"), null, secrets), message);
+      await assert.rejects(verifyQueryHmac("shop=example.myshopify.com", secrets), message);
+      await assert.rejects(verifyAppProxySignature("shop=example.myshopify.com", secrets), message);
+      await assert.rejects(verifySessionToken("a.b.c", { ...token, secrets }), message);
+      await assert.rejects(verifyExtensionToken("a.b.c", { ...token, secrets }), message);
+    }
+    for (const clientId of ["", undefined as unknown as string]) {
+      await assert.rejects(verifySessionToken("a.b.c", { ...token, clientId }), /client ID is missing.*SHOPIFY_API_KEY/);
+      await assert.rejects(verifyExtensionToken("a.b.c", { ...token, clientId }), /client ID is missing.*SHOPIFY_API_KEY/);
+    }
   });
 });
 
@@ -187,11 +208,51 @@ describe("verifyAppProxySignature", () => {
     assert.equal(await verifyAppProxySignature(forged, SECRET, at), false);
   });
 
-  it("accepts ordinary extra parameters, and refuses one whose name ends in shop", async () => {
-    const base = "logged_in_customer_id=1" + "path_prefix=/apps/awesome_reviews" + "shop=shop-name.myshopify.com" + "timestamp=1317327555";
-    const query = "shop=shop-name.myshopify.com&logged_in_customer_id=1&path_prefix=%2Fapps%2Fawesome_reviews&timestamp=1317327555";
-    assert.equal(await verifyAppProxySignature(`id=42&page=2&${query}&signature=${sign("id=42" + base.replace("path_prefix", "page=2path_prefix"))}`, SECRET, at), true);
-    assert.equal(await verifyAppProxySignature(`${query}&workshop=1&signature=${sign(base + "workshop=1")}`, SECRET, at), false);
+  // signs the parameters the way Shopify documents, in any order, and builds the URL's query
+  const signedQuery = (extra: [string, string][], shop = "shop-name.myshopify.com") => {
+    const params: [string, string][] = [...extra, ["shop", shop], ["logged_in_customer_id", "1"], ["path_prefix", "/apps/awesome_reviews"], ["timestamp", "1317327555"]];
+    const pairs = params.map(([key, value]) => `${key}=${value}`).sort((x, y) => Buffer.compare(Buffer.from(x), Buffer.from(y)));
+    return new URLSearchParams([...params, ["signature", sign(pairs.join(""))]]);
+  };
+
+  it("accepts extra parameters whose names end in one of Shopify's, as Shopify documents", async () => {
+    for (const extra of [["id", "42"], ["r", "1shop=b"], ["q", "workshop=woodworking"], ["pet_shop", "1"], ["customer_timestamp", "1"], ["myshop", "1"], ["shopper", "1"], ["workshop", "1"], ["return_to", "/x?shop=1"]] as [string, string][]) {
+      assert.equal(await verifyAppProxySignature(signedQuery([extra]), SECRET, at), true, extra.join("="));
+    }
+  });
+
+  it("rejects the ones Shopify documents as readable two ways", async () => {
+    for (const extra of [["start_timestamp", "1"], ["r", "1shop=b.myshopify.com"]] as [string, string][]) {
+      assert.equal(await verifyAppProxySignature(signedQuery([extra]), SECRET, at), false, extra.join("="));
+    }
+  });
+
+  it("rejects an old request replayed with a new timestamp", async () => {
+    // A visitor adds u=1timestamp=<tomorrow> to a request Shopify signs today. Tomorrow, the same signed
+    // string re-splits into a request with that timestamp, and today's own timestamp hidden in `sorted`.
+    const [today, tomorrow] = [1317327555, 1317327555 + 86_400];
+    const signature = sign(`logged_in_customer_id=1path_prefix=/apps/xshop=shop-name.myshopify.comsorted=1timestamp=${today}u=1timestamp=${tomorrow}`);
+    const replay = new URLSearchParams({
+      logged_in_customer_id: "1",
+      path_prefix: "/apps/x",
+      shop: "shop-name.myshopify.com",
+      sorted: `1timestamp=${today}u=1`,
+      timestamp: String(tomorrow),
+      signature,
+    });
+    assert.equal(await verifyAppProxySignature(replay, SECRET, { nowSeconds: tomorrow }), false);
+  });
+
+  it("rejects one of Shopify's parameters folded into another when it is missing itself", async () => {
+    const extra = "a=1path_prefix=/apps/x" + "logged_in_customer_id=1" + "shop=shop-name.myshopify.com" + "timestamp=1317327555";
+    const moved = new URLSearchParams({ a: "1path_prefix=/apps/x", logged_in_customer_id: "1", shop: "shop-name.myshopify.com", timestamp: "1317327555", signature: sign(extra) });
+    assert.equal(await verifyAppProxySignature(moved, SECRET, at), false);
+  });
+
+  it("sorts by UTF-8 bytes, not by JavaScript's string order", async () => {
+    // "\u{1F600}" comes before "\uFF5E" in UTF-16 and after it in UTF-8
+    assert.ok("\u{1F600}" < "\uFF5E");
+    assert.equal(await verifyAppProxySignature(signedQuery([["\u{1F600}", "1"], ["\uFF5E", "2"]]), SECRET, at), true);
   });
 
   it("rejects a key containing '='", async () => {
@@ -251,5 +312,88 @@ describe("verifySessionToken", () => {
     assert.equal(await verifySessionToken(`${unsignedHeader}.${unsignedPayload}.`, options), null);
     assert.equal(await verifySessionToken(jwt(basePayload, { alg: "HS512" }), options), null);
     assert.equal(await verifySessionToken("not-a-jwt", options), null);
+  });
+
+  it("returns null for a missing token, padding, and extra segments", async () => {
+    const options = { clientId, secrets: SECRET, nowSeconds: now };
+    const token = jwt(basePayload);
+    assert.ok(await verifySessionToken(token, options));
+    for (const bad of [null, undefined, "", `${token}=`, `${token}.`, `${token}.x`, `Bearer ${token}`, `${token}\n`]) assert.equal(await verifySessionToken(bad, options), null, String(bad));
+  });
+
+  it("returns null for an extension token", async () => {
+    const { iss, sid, ...extension } = { ...basePayload, dest: "example.myshopify.com" };
+    assert.equal(await verifySessionToken(jwt(extension), { clientId, secrets: SECRET, nowSeconds: now }), null);
+  });
+});
+
+describe("verifyExtensionToken", () => {
+  const clientId = "client-id-123";
+  const now = 1_700_000_000;
+  const options = { clientId, secrets: SECRET, nowSeconds: now };
+  // the claims Shopify documents for checkout and customer account UI extensions
+  const claims = {
+    dest: "example.myshopify.com",
+    aud: clientId,
+    sub: "gid://shopify/Customer/5",
+    exp: now + 300,
+    nbf: now,
+    iat: now,
+    jti: "f8912129-1af6-4cad-9ca3-76b0f7621087",
+  };
+  const jwt = (payload: object, header: object = { alg: "HS256", typ: "JWT" }, secret = SECRET) => {
+    const segment = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    const unsigned = `${segment(header)}.${segment(payload)}`;
+    return `${unsigned}.${sign(unsigned, secret, "base64url")}`;
+  };
+
+  it("returns the shop and the claims for a valid token", async () => {
+    const result = await verifyExtensionToken(jwt(claims), options);
+    assert.deepEqual(result, { shop: "example.myshopify.com", payload: claims });
+    assert.equal((await verifyExtensionToken(jwt({ ...claims, dest: "https://example.myshopify.com" }), options))?.shop, "example.myshopify.com");
+  });
+
+  it("accepts a token with no customer", async () => {
+    const { sub, ...anonymous } = claims;
+    const result = await verifyExtensionToken(jwt(anonymous), options);
+    assert.equal(result?.shop, "example.myshopify.com");
+    assert.equal(result?.payload.sub, undefined);
+  });
+
+  it("rejects a token the admin issued", async () => {
+    // same secret, and its sub is a staff user's id
+    const admin = { ...claims, iss: "https://example.myshopify.com/admin", dest: "https://example.myshopify.com", sub: "42" };
+    assert.ok(await verifySessionToken(jwt(admin), options));
+    assert.equal(await verifyExtensionToken(jwt(admin), options), null);
+  });
+
+  it("rejects a token for another app, and one that is expired or not valid yet", async () => {
+    assert.equal(await verifyExtensionToken(jwt({ ...claims, aud: "another-app" }), options), null);
+    assert.equal(await verifyExtensionToken(jwt(claims), { ...options, nowSeconds: now + 311 }), null);
+    assert.ok(await verifyExtensionToken(jwt(claims), { ...options, nowSeconds: now + 309 }));
+    assert.equal(await verifyExtensionToken(jwt({ ...claims, nbf: now + 30 }), options), null);
+    const { exp, ...endless } = claims;
+    assert.equal(await verifyExtensionToken(jwt(endless), options), null);
+  });
+
+  it("rejects a bad signature, alg none, and a changed claim", async () => {
+    assert.equal(await verifyExtensionToken(jwt(claims, undefined, "other-secret"), options), null);
+    assert.equal(await verifyExtensionToken(jwt(claims, { alg: "none" }), options), null);
+    const [header, , signature] = jwt(claims).split(".");
+    const forged = Buffer.from(JSON.stringify({ ...claims, sub: "gid://shopify/Customer/6" })).toString("base64url");
+    assert.equal(await verifyExtensionToken(`${header}.${forged}.${signature}`, options), null);
+    for (const bad of [null, undefined, "", "not-a-jwt", `${header}.${forged}.`]) assert.equal(await verifyExtensionToken(bad, options), null);
+  });
+
+  it("rejects a dest that isn't a store", async () => {
+    for (const dest of ["example.myshopify.com.attacker.test", "attacker.test/example.myshopify.com", "http://example.myshopify.com", "", undefined, 5]) {
+      assert.equal(await verifyExtensionToken(jwt({ ...claims, dest }), options), null, String(dest));
+    }
+  });
+
+  it("accepts either secret during a rotation", async () => {
+    const old = jwt(claims, undefined, "old-secret");
+    assert.ok(await verifyExtensionToken(old, { ...options, secrets: ["new-secret", "old-secret"] }));
+    assert.equal(await verifyExtensionToken(old, { ...options, secrets: "new-secret" }), null);
   });
 });

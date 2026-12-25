@@ -27,9 +27,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
   await webhookQueue.add(
     topic,
-    { shop, payload, webhookId },
+    { shop, topic, payload },
     {
-      // drops a second delivery of the same webhook for 24 hours
+      // drops a second delivery of the same webhook for 24 hours. The worker reads the id from job.deduplicationId
       deduplication: { id: webhookId, ttl: 24 * 60 * 60 * 1000 },
       // 10 attempts starting 2 seconds apart and doubling, like Gadget's webhook retries
       attempts: 10,
@@ -40,7 +40,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 };
 ```
 
-`authenticate.webhook` does one more thing: it loads the store's offline session and, when the access token has less than 5 minutes left, refreshes it before returning. If that refresh fails, it answers 500, although the HMAC was valid. So a store whose refresh token was retired during the move fails every webhook until its merchant opens the app, and Shopify drops each one after 8 retries. Your reconciliation is what recovers those. If webhook intake must not depend on token state, verify with `verifyWebhook` in that route instead.
+`webhookQueue` is a BullMQ queue named `webhooks`, exported from `app/queues.server.ts` ([platforms/common.md](platforms/common.md#run-a-bullmq-worker-that-drains-on-deploy) has that file and the worker's). Its Redis connection needs `enableOfflineQueue: false` and `maxRetriesPerRequest: 1`, so `add` fails at once while Redis is down, the route answers 500, and Shopify sends the webhook again. With the worker's `maxRetriesPerRequest: null`, the route waits for Redis past the 5 seconds. The worker calls `handleWebhook(job.data)`, one function that picks the work by `topic`. The template spells the topic `ORDERS_UPDATED`, and Shopify's `X-Shopify-Topic` header spells it `orders/updated`.
+
+`authenticate.webhook` does one more thing: it loads the store's offline session and, when the access token has less than 5 minutes left, refreshes it before returning. That refresh can fail although the HMAC was valid, and the route sees one of two things:
+
+- **`admin` and `session` are undefined.** `@shopify/shopify-app-react-router` 4.0.3 and later returns this when Shopify answers `401` with `invalid_request`, which is a dead refresh token. A route that skips its work when `admin` is missing and answers 200 loses the webhook, because Shopify doesn't resend it. Queue the job first, as above, and let the job deal with the missing token.
+- **A 500.** Every other failed refresh gives this, such as a `429` or a timeout, and so does a dead token on 4.0.2 and earlier. Shopify's docs now show `invalid_grant` for a dead token, which 4.0.8 doesn't recognize, so a store whose token was retired during the move can still get a 500 for every webhook. Shopify drops each one after 8 retries.
+
+Your reconciliation recovers what was dropped. If webhook intake must not depend on token state, verify with `verifyWebhook` in that route instead.
 
 Without the template, verify with `verifyWebhook` from [shopify-signatures.md](shopify-signatures.md) and read `X-Shopify-Webhook-Id`, `X-Shopify-Topic`, and `X-Shopify-Shop-Domain` from the headers.
 
@@ -92,7 +99,7 @@ A queue's deduplication covers deliveries that arrive while the job is known to 
 -- in db/migrations/processed_webhook.sql
 create table processed_webhook (
   webhook_id text primary key,
-  received_at timestamptz not null default now()
+  processed_at timestamptz not null default now()
 );
 ```
 
@@ -106,7 +113,7 @@ await withShop(pool, shopId, async (client) => {
 });
 ```
 
-Because the insert and the write commit together, a job that fails halfway leaves no record of the id, and the retry processes the webhook. Recording the id in its own statement first would make the retry skip a webhook that was never processed. Delete rows older than a week on a schedule.
+`webhookId` is `job.deduplicationId`, which the route set. Because the insert and the write commit together, a job that fails halfway leaves no record of the id, and the retry processes the webhook. Recording the id in its own statement first would make the retry skip a webhook that was never processed. Delete rows older than a week on a schedule.
 
 `X-Shopify-Webhook-Id` identifies one delivery and stays the same across retries. Two subscriptions to the same topic get different webhook ids for the same change. They share `X-Shopify-Event-Id`, so use that if you subscribe twice and want one run.
 
@@ -164,18 +171,20 @@ Handle the delete topics too, such as `orders/delete` and `products/delete`. The
 
 ## Do work only when a field you care about changed
 
-Gadget actions often checked `record.changed("financialStatus")` before doing work. Lock the row, read the old value, write, and compare, all in one transaction:
+Gadget actions often checked `record.changed("financialStatus")` before doing work. Take a lock, read the old value, write, and compare, all in one transaction. This one queues the "order paid" work once, when the order becomes paid:
 
 ```typescript
 // in app/jobs/handleOrderUpdated.server.ts
+// orders/create and orders/updated can run at the same moment, and `for update` can't lock a row that isn't there yet
+await client.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`order:${orderId}`]);
 const before = await client.query("select financial_status from shopify_order where id = $1 for update", [orderId]);
 const written = await client.query(upsertOrderFromWebhook, values);
-const changed = written.rowCount === 1 && before.rows[0]?.financial_status !== payload.financial_status;
-// the outbox row commits with the write: a retry after the commit finds the status already changed and queues nothing
-if (changed) await client.query("insert into outbox (job_name, payload) values ('orderPaid', $1)", [{ orderId: String(orderId) }]);
+const becamePaid = written.rowCount === 1 && payload.financial_status === "paid" && before.rows[0]?.financial_status !== "paid";
+// the outbox row commits with the write: a retry after the commit finds the order already paid and queues nothing
+if (becamePaid) await client.query("insert into outbox (job_name, payload) values ('orderPaid', $1)", [{ orderId: String(orderId) }]);
 ```
 
-This also stops echo loops, where your app writes to Shopify, Shopify sends the change back as a webhook, and the handler writes to Shopify again.
+Compare with the value you act on, not only for a change: a check for any change also fires on `pending` and `refunded`. The comparison also stops echo loops, where your app writes to Shopify, Shopify sends the change back as a webhook, and the handler writes to Shopify again.
 
 Queue the job through the outbox in [actions-and-transactions.md](actions-and-transactions.md#a-job-that-must-never-be-lost), not with a `queue.add` after the commit, which loses the job when the `add` fails ([Queue jobs that depend on a change](https://docs.gadget.dev/guides/moving-to-another-platform#queue-jobs-that-depend-on-a-change)).
 
@@ -248,12 +257,16 @@ The `uninstall` action becomes the `app/uninstalled` webhook handler. Set `state
 
 | Gadget model action | Webhook topics |
 |---|---|
-| `shopifyShop` install, reinstall, uninstall | `app/uninstalled`. Install and reinstall come from `afterAuth` (see above) |
+| `shopifyShop` install, reinstall, update, uninstall | `shop/update` and `app/uninstalled`. Install and reinstall come from `afterAuth` (see above) |
 | `shopifyOrder` create, update, delete | `orders/create`, `orders/updated`, `orders/delete` |
 | `shopifyProduct` create, update, delete | `products/create`, `products/update`, `products/delete` |
 | `shopifyGdprRequest` create | `customers/data_request`, `customers/redact`, `shop/redact` in `compliance_topics` |
 
 The inventory script lists the topics in `shopify.app.toml`. Apps on framework versions before 1.7 had per-store subscriptions instead; the topics are in each model action's trigger and in the Shopify connection settings.
+
+Gadget subscribed every app to `shop/update`, so add it even when no action uses it. Without it, each store's name, email, plan, and currency stay as they were on the day of the move.
+
+If the app charges merchants through the Billing API, two more things pointed at Gadget. The `returnUrl` passed to [`appSubscriptionCreate`](https://shopify.dev/docs/api/admin-graphql/latest/mutations/appSubscriptionCreate) is where Shopify sends the merchant after they approve a charge, so build it from the new app's URL. And subscribe to `app_subscriptions/update`, which reports each change to a subscription's status. An app on [Shopify App Pricing](https://shopify.dev/docs/apps/launch/billing/shopify-app-pricing#redirection-url) sets a welcome link on each plan instead: change any that is a full URL on the Gadget domain.
 
 `shop/redact` arrives 48 hours after the store uninstalls the app, so its handler must work without a session or an access token. The template's `authenticate.webhook` returns `session` as undefined when it has no session for the store, and the template's own `app/uninstalled` handler deletes the store's sessions. Shopify requires a 401 for a compliance webhook with a bad HMAC, which `authenticate.webhook` and the pattern in [shopify-signatures.md](shopify-signatures.md) both give. When you port the `shop/redact` handler, find the tables to clear by listing every table with a `shop_id` column from `information_schema.columns`, as the policy check in [shop-tenancy.md](shop-tenancy.md) does. A list kept by hand misses the table you add next year.
 
@@ -264,6 +277,7 @@ Gadget uses per-store subscriptions for models with metafield fields because sub
 ## Common pitfalls
 
 - **Doing the work before responding.** Anything slower than 5 seconds is processed twice, unless a gateway such as Hookdeck answers Shopify for you.
+- **Answering 200 without doing the work when `admin` is undefined.** The store's token is dead, and Shopify won't send the webhook again. Queue it.
 - **A redirect on the webhook URL.** A trailing-slash or `www` redirect counts as a failed delivery. Give Shopify the final URL.
 - **Recording the webhook id outside the write's transaction.** A failed job then marks a webhook processed that never was.
 - **Checking `updated_at` in a separate `select`.** Two workers can both pass the check and the older one can write last. Put the check in the `where` of the upsert.

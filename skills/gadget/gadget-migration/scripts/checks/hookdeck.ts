@@ -266,7 +266,7 @@ function routeFindings(repo: Repo): Finding[] {
       });
     }
     if (!behindHookdeck || !/authenticate\.webhook\s*\(/.test(code)) continue;
-    const imports = [...text.matchAll(/from\s+["'](\.{1,2}\/[^"']+)["']/g)].map((m) => new URL(m[1], `file:///${file}`).pathname.slice(1));
+    const imports = [...text.matchAll(/(?:from\s+|require\s*\(\s*)["'](\.{1,2}\/[^"']+)["']/g)].map((m) => new URL(m[1], `file:///${file}`).pathname.slice(1));
     const checked = [text, ...imports.flatMap((base) => [base, `${base}.ts`, `${base}.tsx`, `${base}.js`].map((f) => repo.read(f) ?? ""))].some((t) => /x-hookdeck-signature/.test(t));
     if (checked) continue;
     findings.push({
@@ -285,7 +285,7 @@ function routeFindings(repo: Repo): Finding[] {
 function processedWebhookFindings(repo: Repo): Finding[] {
   if (!hasHookdeckToml(repo)) return [];
   const toml = repo.find(TOML).find((f) => /hkdk\.events/.test(repo.read(f) ?? ""))!;
-  const schemaFiles = [...repo.find(/\.sql$/), ...repo.find(/(^|\/)schema\.prisma$/)];
+  const schemaFiles = [...repo.find(/\.sql$/), ...repo.find(/\.prisma$/)];
   const table = schemaFiles.find((f) => /processed_webhook|webhook_?id\b[^\n]*(primary key|@id|@unique)|@@map\("processed_webhook"\)/i.test(repo.read(f) ?? ""));
   if (!table) {
     return [

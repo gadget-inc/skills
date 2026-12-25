@@ -2,7 +2,7 @@
 import { DOCS, type CheckModule, type Finding, type Repo } from "./types.ts";
 import { lineAt, lineOf, parseJsonc } from "./read-config.ts";
 import { expandScripts } from "./common.ts";
-import { mask } from "./source-scan.ts";
+import { importsPackage, mask } from "./source-scan.ts";
 
 const GUIDE = `${DOCS}/vercel`;
 const REF = "references/platforms/vercel.md";
@@ -108,7 +108,7 @@ function configFindings(repo: Repo, text: string, config: any): Finding[] {
       file: "vercel.json",
       line: lineOf(text, `"${key}"`),
       message: `vercel.json declares ${schedules.length + crons.length} schedule${schedules.length + crons.length === 1 ? "" : "s"}. Vercel turns on a production schedule as soon as a production deployment declares it, so a deploy before the switch runs each job in Gadget and here.`,
-      fix: 'Before the switch, run vercel schedules list --environment production and check that each schedule is inactive. Turn one off with vercel schedules disable <name>, or add the section in the cutover\'s "Move scheduled work" deploy.',
+      fix: 'Before the switch, run vercel schedules list --environment production and check that each schedule is inactive. Turn one off with vercel schedules disable <name>, or add the section in a deploy during the cutover\'s Move tokens step.',
       docs: `${GUIDE}#cut-over-to-the-new-platform`,
     });
   }
@@ -207,7 +207,7 @@ function codeFindings(repo: Repo, config: any): Finding[] {
     }
 
     const pool = text.match(/new\s+Pool\s*\(/);
-    if (pool && /from\s+["']pg["']/.test(text) && !/attachDatabasePool/.test(text)) {
+    if (pool && importsPackage(text, "pg") && !/attachDatabasePool/.test(text)) {
       findings.push({
         id: "vercel/pg-pool",
         severity: "warning",
@@ -220,7 +220,7 @@ function codeFindings(repo: Repo, config: any): Finding[] {
       });
     }
 
-    const multipart = text.match(/from\s+["'](@mjackson\/form-data-parser|@remix-run\/form-data-parser|multer|busboy|formidable)["']|unstable_parseMultipartFormData/);
+    const multipart = text.match(/(?:from\s+|(?:require|import)\s*\(\s*)["'](@mjackson\/form-data-parser|@remix-run\/form-data-parser|multer|busboy|formidable)["']|unstable_parseMultipartFormData/);
     if (multipart) {
       findings.push({
         id: "vercel/multipart-upload",

@@ -7,7 +7,7 @@ Shop tenancy means each store only reads and writes its own records. On Gadget i
 - **Reads:** the `shopify-app-users` role has a Gelly filter on every Shopify model, `where shopId == $session.shopId`. Custom models get the same filter when you add it.
 - **Writes:** `preventCrossShopDataAccess(params, record)` in each action sets `shopId` on new records from the session, and rejects a write that names another store. Gadget's default action code calls it when the model has a `shopifyShop` relationship. It does nothing when the caller has no store, such as an API key with access control turned off or a scheduled action.
 
-Both applied to calls from outside: the frontend, and loaders using the session's client. Code inside actions and routes was different. The `api` object there had admin access by default, so `api.auditLog.findMany()` in an action returned every store's records unless the code added its own `shopId` filter or used `api.actAsSession`. When you port that code, keep the filters it wrote by hand, and expect row-level security to reject the queries that read across stores on purpose.
+Both applied to calls from outside: the frontend, and loaders using the session's client. Code inside actions and routes was different. The `api` object there had admin access by default, so `api.auditLog.findMany()` in an action returned every store's records unless the code added its own `shopId` filter or used `api.actAsSession`. When you port that code, keep the filters it wrote by hand, and give the queries that read across stores on purpose their own path ([Code that works across stores](#code-that-works-across-stores)), because row-level security hides other stores' rows from them.
 
 On the new platform nothing does this unless you build it. Without it, `prisma.auditLog.findMany()` on an admin page returns the records of every store the app is installed on, not only the store viewing the page.
 
@@ -16,7 +16,7 @@ There are two ways to rebuild it. Pick one per app and use it everywhere.
 | | Postgres row-level security | Filters in your data access code |
 |---|---|---|
 | Where the check lives | In the database, on every query | In one helper every query goes through |
-| A query that forgets the store | Fails with an error | Returns every store's rows |
+| A query that forgets the store | Reads 0 rows, and a write fails | Returns every store's rows |
 | Setup | A policy per table, a separate database role, a transaction per request | A helper and code review |
 | Works with | Any client that can run SQL in a transaction, including through a pooler in transaction mode | Any client |
 
@@ -30,7 +30,7 @@ alter table audit_log enable row level security;
 alter table audit_log force row level security;
 
 create policy audit_log_shop_isolation on audit_log
-  using (shop_id = current_setting('app.shop_id')::bigint);
+  using (shop_id = nullif(current_setting('app.shop_id', true), '')::bigint);
 ```
 
 The `using` expression also checks inserts and updates, so a write with another store's `shop_id` fails with `new row violates row-level security policy`. That replaces `preventCrossShopDataAccess`. An update or delete aimed at another store's row by id doesn't fail. It matches 0 rows, so check the row count where the code expects a change.
@@ -110,14 +110,18 @@ export function withShop<T>(db: NodePgDatabase, shopId: bigint, fn: (tx: Transac
 }
 ```
 
-Prisma's interactive transactions time out after 5 seconds unless you pass `{ timeout }` as the second argument to `$transaction`. Every query in the callback has to use `tx`. A call on the outer `prisma`, `pool`, or `db` inside the callback runs on another connection with no store set, and fails.
+Prisma's interactive transactions time out after 5 seconds unless you pass `{ timeout }` as the second argument to `$transaction`. Every query in the callback has to use `tx`. A call on the outer `prisma`, `pool`, or `db` inside the callback runs on another connection with no store set, so it reads 0 rows.
 
 ### What a forgotten `withShop` does
 
-A query that runs outside `withShop` fails instead of returning other stores' rows:
+A query that runs outside `withShop` never returns another store's rows:
 
-- On a connection that never set `app.shop_id`, `current_setting` raises `unrecognized configuration parameter "app.shop_id"`.
-- On a pooled connection where an earlier transaction set it, the setting is back to an empty string after that transaction, and the `::bigint` cast raises `invalid input syntax for type bigint: ""`.
+- A `select`, `update`, or `delete` matches 0 rows and raises no error.
+- An `insert` fails with `new row violates row-level security policy`.
+
+`current_setting('app.shop_id', true)` is null on a connection that never set a store, and an empty string on a pooled connection where an earlier transaction did. `nullif` turns both into null, and `shop_id = null` matches no row. Without the `true` and the `nullif`, both cases raise an error instead.
+
+So a page with no records, or a job that changed nothing, can mean a missing `withShop`. Check for it before you look for missing data.
 
 If you pass `false` as the third argument to `set_config`, the store stays on the connection after the transaction, and the next request that borrows it reads the previous store's rows. Always pass `true`.
 
@@ -139,7 +143,7 @@ That lookup runs before `app.shop_id` is set, so it can't sit behind the policy.
 
 ### Code that works across stores
 
-A scheduled job that prunes old rows for every store, a reconciliation loop, and a migration script all run without one current store. Under the policy they fail like any other query with no store set. Either loop over the stores and call `withShop` for each, or give those jobs their own database role with `bypassrls` and a connection string the web process never sees.
+A scheduled job that prunes old rows for every store, a reconciliation loop, and a migration script all run without one current store. Under the policy they find 0 rows, so a nightly prune deletes nothing and reports success. Either loop over the stores and call `withShop` for each, or give those jobs their own database role with `bypassrls` and a connection string the web process never sees.
 
 ### Customer tenancy
 
@@ -151,10 +155,10 @@ create role storefront_user login password 'change-me' nosuperuser nobypassrls;
 grant select on customer_note to storefront_user;
 
 create policy customer_note_customer_isolation on customer_note as restrictive for all to storefront_user
-  using (customer_id = current_setting('app.customer_id')::bigint);
+  using (customer_id = nullif(current_setting('app.customer_id', true), '')::bigint);
 ```
 
-Requests from customers connect as `storefront_user` and set both `app.shop_id` and `app.customer_id` at the start of the transaction. Requests from the merchant's admin keep connecting as `app_user` and see every customer in their store. Take the customer id from a verified source: the `logged_in_customer_id` parameter of a verified app proxy request, or the `sub` claim of a verified customer account session token.
+Requests from customers connect as `storefront_user` and set both `app.shop_id` and `app.customer_id` at the start of the transaction. Requests from the merchant's admin keep connecting as `app_user` and see every customer in their store. Take the customer id from a verified source: the `logged_in_customer_id` parameter of a verified app proxy request, or the `sub` claim of an extension token that passed `verifyExtensionToken` ([shopify-signatures.md](shopify-signatures.md#checkout-and-customer-account-extension-tokens)). `sub` is a global id such as `gid://shopify/Customer/5`, so keep the number at the end.
 
 ## Option B: filters in your data access code
 
@@ -194,7 +198,7 @@ This is simpler to set up, but a single query that skips the helper exposes ever
 - **Background jobs without a store.** Jobs run outside any request, so pass the shop id in the job payload and call `withShop` inside the job.
 - **Tables without `shop_id`.** Child records such as line items need their own `shop_id` column for a simple policy, or a policy that joins to the parent.
 - **A new table with no policy.** A table without `enable row level security` is readable across stores by `app_user`. List the tables that have a `shop_id` column and no policy: `select c.table_name from information_schema.columns c join pg_class t on t.relname = c.table_name and t.relnamespace = 'public'::regnamespace where c.table_schema = 'public' and c.column_name = 'shop_id' and not t.relrowsecurity;`.
-- **Expecting an error from a cross-store update.** It changes 0 rows without failing.
+- **Expecting an error from a cross-store update, or from a query with no store set.** Both find 0 rows without failing.
 
 ## Related references
 

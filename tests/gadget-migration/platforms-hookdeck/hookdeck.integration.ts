@@ -315,9 +315,9 @@ describe("scripts/hookdeck.ts against a stand-in API", () => {
         .map((statement) => statement.trim())
         .filter(Boolean);
       for (const statement of statements) await db.$executeRawUnsafe(statement);
-      await db.$executeRawUnsafe("insert into processed_webhook (webhook_id, received_at) select 'old-' || n, now() - interval '10 days' from generate_series(1, 25000) n");
-      await db.$executeRawUnsafe("insert into processed_webhook (webhook_id, received_at) select 'mid-' || n, now() - interval '20 days' from generate_series(1, 50) n");
-      await db.$executeRawUnsafe("insert into processed_webhook (webhook_id, received_at) select 'new-' || n, now() - interval '2 days' from generate_series(1, 100) n");
+      await db.$executeRawUnsafe("insert into processed_webhook (webhook_id, processed_at) select 'old-' || n, now() - interval '10 days' from generate_series(1, 25000) n");
+      await db.$executeRawUnsafe("insert into processed_webhook (webhook_id, processed_at) select 'mid-' || n, now() - interval '20 days' from generate_series(1, 50) n");
+      await db.$executeRawUnsafe("insert into processed_webhook (webhook_id, processed_at) select 'new-' || n, now() - interval '2 days' from generate_series(1, 100) n");
       await db.$disconnect();
     });
 

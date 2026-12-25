@@ -347,7 +347,11 @@ function outsideStepFindings(fns: InngestFunction[]): Finding[] {
     const body = fn.body;
     const spans: [number, number][] = [];
     // step.run(...), step.sendEvent(...), and the rest run once and are recorded
-    for (const c of calls(body, "\\bstep\\.[\\w$]+")) spans.push([c.index, c.close]);
+    // with the await before them, or it would look like it waits for the next line in code with no semicolons
+    for (const c of calls(body, "\\bstep\\.[\\w$]+")) {
+      const before = /\bawait\s+$/.exec(body.slice(0, c.index));
+      spans.push([before ? before.index : c.index, c.close]);
+    }
     // nested functions run where they're called; a call outside a step is an await in the body
     for (const m of body.slice(1).matchAll(/=>\s*\{|function\s*[\w$]*\s*\([^)]*\)\s*\{/g)) {
       const open = 1 + m.index! + m[0].length - 1;
@@ -404,7 +408,7 @@ function cronFindings(repo: Repo, fns: InngestFunction[]): Finding[] {
       file: fn.file,
       line: fn.line,
       message: `${fn.name ?? "This cron function"} starts running as soon as the production app syncs with Inngest, so a deploy before the cutover runs it next to Gadget's scheduled action.`,
-      fix: "Keep cron functions out of the served array until the cutover's Move scheduled work step, such as behind process.env.INNGEST_SCHEDULES, or check in the Inngest dashboard that production hasn't synced them yet.",
+      fix: "Keep cron functions out of the served array until the cutover's Move tokens step, such as behind process.env.INNGEST_SCHEDULES, or check in the Inngest dashboard that production hasn't synced them yet.",
       docs: `${GUIDE}#cut-over-to-the-new-platform`,
     });
   }

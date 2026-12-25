@@ -26,9 +26,15 @@ function base64UrlToBytes(value: string): Uint8Array {
   return Uint8Array.from(binary, (char) => char.charCodeAt(0));
 }
 
+function parseSegment(segment: string): Record<string, unknown> | null {
+  const value: unknown = JSON.parse(new TextDecoder().decode(base64UrlToBytes(segment)));
+  return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
+}
+
 /**
  * Returns the claims when the token is genuine, current, and addressed to this app. Returns null
  * otherwise. `clockToleranceSeconds` allows for clock drift between BigCommerce and your server.
+ * A missing client ID or secret throws, so an unset variable doesn't look like a bad token.
  */
 export async function verifyBigCommerceSignedPayload(
   token: string | null | undefined,
@@ -36,24 +42,25 @@ export async function verifyBigCommerceSignedPayload(
   clientSecret: string,
   { now = Date.now(), clockToleranceSeconds = 5 }: { now?: number; clockToleranceSeconds?: number } = {}
 ): Promise<VerifiedBigCommercePayload | null> {
-  if (!token || !clientSecret) return null;
-  const parts = token.split(".");
-  if (parts.length !== 3) return null;
-  const [encodedHeader, encodedPayload, encodedSignature] = parts;
+  if (!clientId || !clientSecret) throw new Error("The BigCommerce client ID or client secret is missing. Check the app's environment variables.");
+  // three base64url segments, with no padding
+  const parts = /^([\w-]+)\.([\w-]+)\.([\w-]+)$/.exec(token ?? "");
+  if (!parts) return null;
+  const [, encodedHeader = "", encodedPayload = "", encodedSignature = ""] = parts;
 
-  let header: { alg?: string };
-  let payload: BigCommerceSignedPayload;
+  let header: { alg?: unknown } | null;
+  let payload: BigCommerceSignedPayload | null;
   let signature: Uint8Array;
   try {
-    header = JSON.parse(new TextDecoder().decode(base64UrlToBytes(encodedHeader)));
-    payload = JSON.parse(new TextDecoder().decode(base64UrlToBytes(encodedPayload)));
+    header = parseSegment(encodedHeader);
+    payload = parseSegment(encodedPayload) as BigCommerceSignedPayload | null;
     signature = base64UrlToBytes(encodedSignature);
   } catch {
     return null;
   }
 
   // Accept HS256 only. A token that names its own algorithm, such as "none", is rejected here.
-  if (header.alg !== "HS256") return null;
+  if (!payload || header?.alg !== "HS256") return null;
 
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(clientSecret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
   // crypto.subtle.verify compares in constant time. The copy is ArrayBuffer-backed, which TypeScript 5.9 requires here
@@ -65,7 +72,7 @@ export async function verifyBigCommerceSignedPayload(
   if (typeof payload.exp !== "number" || seconds > payload.exp + clockToleranceSeconds) return null;
   if (typeof payload.nbf === "number" && seconds < payload.nbf - clockToleranceSeconds) return null;
 
-  const storeHash = /^stores\/([a-z0-9]+)$/i.exec(payload.sub ?? "")?.[1];
+  const storeHash = /^stores\/([a-z0-9]+)$/i.exec(String(payload.sub))?.[1];
   if (!storeHash) return null;
   return { ...payload, storeHash };
 }

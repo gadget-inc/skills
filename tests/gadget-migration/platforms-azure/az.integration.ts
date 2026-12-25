@@ -1,8 +1,8 @@
 // Parses every az command in azure.md's scripts with the real Azure CLI 2.88.0, unauthenticated, in its
 // Docker image. az checks flags and many values before it looks for an account, so a misspelled flag fails
-// with "unrecognized arguments" and a valid command fails with "Please run 'az login'". The image has no
-// extensions, so the preview flag --scale-rule-identity, from the containerapp extension, is removed
-// first. Skips without Docker. Run with: npm test (from this folder)
+// with "unrecognized arguments" and a valid command fails with "Please run 'az login'". The scripts install
+// the containerapp extension for real, which needs network access and no account, so az also checks the
+// extension's own flags, such as --scale-rule-identity. Skips without Docker. Run with: npm test (from this folder)
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -26,14 +26,15 @@ const harness = String.raw`
 set -u
 real=$(command -v az)
 az() {
-  local args=() skip_next=0 a out
-  for a in "$@"; do
-    if [ "$skip_next" = 1 ]; then skip_next=0; continue; fi
-    if [ "$a" = "--scale-rule-identity" ]; then skip_next=1; continue; fi
-    args+=("$a")
-  done
-  # the scripts run with set -e, and every real call fails at the login check
-  out=$("$real" "${"$"}{args[@]}" 2>&1) || true
+  local out
+  # the one command that needs no account
+  if [ "$1 $2" = "extension add" ]; then
+    out=$("$real" "$@" 2>&1) && return 0
+    printf 'EXTENSION FAIL: az %s\n%s\n' "$*" "$out" | tee -a /w/failures.log >&2
+    exit 1
+  fi
+  # the scripts run with set -e, and every other real call fails at the login check
+  out=$("$real" "$@" 2>&1) || true
   if printf '%s' "$out" | grep -qiE 'unrecognized arguments|the following arguments are required|invalid choice|InvalidArgumentValue|is not a valid value|usage error|not in the allowed values|expected one argument'; then
     printf 'PARSE FAIL: az %s\n%s\n' "$*" "$out" | tee -a /w/failures.log >&2
     exit 1

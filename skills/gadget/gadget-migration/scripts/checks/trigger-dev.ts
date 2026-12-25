@@ -1,7 +1,7 @@
 // Checks for apps moving to Trigger.dev. references/platforms/trigger-dev.md explains each one.
 import { DOCS, type CheckModule, type Finding, type Repo } from "./types.ts";
 import { lineAt, lineOf } from "./read-config.ts";
-import { calls, closing, mask, props, transactionSpans, type Call, type Prop } from "./source-scan.ts";
+import { calls, closing, importsPackage, mask, props, transactionSpans, type Call, type Prop } from "./source-scan.ts";
 
 const GUIDE = `${DOCS}/trigger-dev`;
 const CONFIG = "trigger.config.ts";
@@ -245,7 +245,7 @@ function taskFindings(tasks: TaskDef[]): Finding[] {
         file: t.file,
         line: lineAt(t.text, cron.index),
         message: "A declarative cron starts running as soon as a production deployment that contains it is live, so a deploy before the cutover runs it next to Gadget's scheduled action.",
-        fix: "Leave cron off the task and attach the schedule with schedules.create at the cutover, as references/platforms/trigger-dev.md shows, or deploy this task only in the Move scheduled work step.",
+        fix: "Leave cron off the task and attach the schedule with schedules.create in the cutover's Move tokens step, as references/platforms/trigger-dev.md shows, or deploy this task only then.",
         docs: `${GUIDE}#cut-over-to-the-new-platform`,
       });
     }
@@ -475,7 +475,7 @@ function configFindings(repo: Repo, tasks: TaskDef[]): Finding[] {
       });
     }
     const files = taskFiles(repo, config);
-    const usesPrisma = files.some((f) => /from\s+["']@prisma\/client["']|new\s+PrismaClient\s*\(/.test(repo.read(f) ?? ""));
+    const usesPrisma = files.some((f) => importsPackage(repo.read(f) ?? "", "@prisma/client") || /new\s+PrismaClient\s*\(/.test(repo.read(f) ?? ""));
     if (usesPrisma && !/prismaExtension\s*\(/.test(config)) {
       findings.push({
         id: "trigger-dev/prisma-extension",

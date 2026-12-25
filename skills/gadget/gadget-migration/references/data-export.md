@@ -30,7 +30,7 @@ grant gadget_export to postgres;
 
 Give Data export a connection string such as `postgresql://gadget_export:<password>@db.example.com/my_app?sslmode=require`, with a public hostname and no options other than `sslmode` and `channel_binding`. Gadget verifies the certificate and hostname. For a private CA, paste its PEM under **Custom TLS certificate authority**. Data export refuses `channel_binding=require`, so if the database requires channel binding, or can't accept Gadget's connection without loosening its network rules, use a ZIP or S3.
 
-Click **Test connection**, then **Export to PostgreSQL**. **Recent exports** shows the schema name and row counts when it finishes. Each export creates a new schema, and one ending in `_loading` didn't finish. One export runs at a time per app.
+Click **Test connection**, then **Export to PostgreSQL**. When it finishes, **Recent exports** shows the schema name and one total for the rows copied. This export has no `manifest.json`, so count each table yourself. Each export creates a new schema, and one ending in `_loading` didn't finish. One export runs at a time per app.
 
 ### To a ZIP or S3
 
@@ -60,7 +60,7 @@ From S3, decompress `data.sql.gz` first. Use another schema, such as `gadget_exp
 Data export notes each model's highest id when it starts, then reads rows in id order from a read replica. A row created after that is missing, a row changed after its read is stale, and the replica can lag behind. So export twice:
 
 1. **First export,** while Gadget still runs. Note the time a few minutes before it starts, to allow for replica lag, in case you need the Internal API catch-up. Load it, and rehearse the load until it's routine.
-2. **Final export,** after writes to Gadget stop and its queue drains ([cutover.md](cutover.md)). Let the replica catch up, export into a new schema, load it with the same script, and compare row counts and the newest rows with Gadget's.
+2. **Final export,** after writes to Gadget stop and its queue drains ([cutover.md](cutover.md)). Let the replica catch up, export into a new schema, load it with the same script, and compare the ids in each table with the export's.
 
 ## Load the records
 

@@ -27,7 +27,8 @@ export interface Repo {
   // every file under root, relative, with forward slashes, skipping node_modules, build output, and .git
   files: string[];
   exists(path: string): boolean;
-  // the file's text, or null when it doesn't exist or isn't readable
+  // the file's text, or null when it doesn't exist or isn't readable. Line endings are \n, and source files
+  // go through normalizeSource, which keeps every line where it was.
   read(path: string): string | null;
   // files whose relative path matches the pattern
   find(pattern: RegExp): string[];

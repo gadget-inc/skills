@@ -61,7 +61,7 @@ az containerapp job create --name my-app-long-jobs "${COMMON[@]}" --registry-ide
   --command npm --args run long-job \
   --secrets "${SECRETS[@]}" --env-vars "${ENV_VARS[@]}"
 
-# create scheduled jobs in the cutover's Move scheduled work step: each one runs as soon as it exists
+# create scheduled jobs in the cutover's Move tokens step: each one runs as soon as it exists
 if [ "${CREATE_SCHEDULED_JOBS:-0}" = 1 ]; then
   az containerapp job create --name prune-audit-logs "${COMMON[@]}" --registry-identity "$APP_IDENTITY" --mi-user-assigned "$APP_IDENTITY" \
     --trigger-type Schedule --cron-expression "0 2 * * *" --replica-timeout 120 --replica-retry-limit 2 \

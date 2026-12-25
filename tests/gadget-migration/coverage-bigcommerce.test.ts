@@ -79,6 +79,24 @@ describe("verifyBigCommerceSignedPayload", () => {
     for (const token of [null, "", "abc", "a.b.c", "a.b.c.d", `${encode({ alg: "HS256" })}.not-json.sig`]) {
       assert.equal(await verify(token), null);
     }
-    assert.equal(await verifyBigCommerceSignedPayload(sign(claims, ""), CLIENT_ID, ""), null);
+  });
+
+  it("returns null for a header or payload that is JSON but not an object", async () => {
+    for (const value of [null, 5, "text"]) {
+      assert.equal(await verify(sign(value)), null);
+      assert.equal(await verify(sign(claims, CLIENT_SECRET, value)), null);
+    }
+    assert.equal(await verify(sign({ ...claims, sub: undefined })), null);
+    assert.equal(await verify(sign({ ...claims, sub: 5 })), null);
+  });
+
+  it("returns null for padding and extra segments", async () => {
+    for (const token of [`${sign(claims)}=`, `${sign(claims)}.x`, `${sign(claims)}\n`]) assert.equal(await verify(token), null);
+  });
+
+  it("throws when the client ID or secret is missing, instead of answering like a bad token", async () => {
+    const { aud, ...withoutAudience } = claims;
+    await assert.rejects(verifyBigCommerceSignedPayload(sign(claims, ""), CLIENT_ID, ""), /client secret is missing/);
+    await assert.rejects(verifyBigCommerceSignedPayload(sign(withoutAudience), undefined as unknown as string, CLIENT_SECRET, { now: NOW }), /client ID .* is missing/);
   });
 });

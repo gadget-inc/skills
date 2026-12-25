@@ -17,7 +17,7 @@ const block = [...markdown.matchAll(/```typescript\n([\s\S]*?)```/g)].map((match
 assert.ok(block, "no code block for scripts/delete-store-subscriptions.ts in cutover.md");
 
 type Subscription = { id: string; topic: string; uri: string };
-let deleteStoreSubscriptions: (admin: any, keepPrefix: string, dryRun?: boolean) => Promise<Subscription[]>;
+let deleteStoreSubscriptions: (admin: any, customDomains: string[], dryRun?: boolean) => Promise<Subscription[]>;
 
 before(async () => {
   const js = (nodeModule as any).stripTypeScriptTypes(block) as string;
@@ -57,7 +57,7 @@ const SUBSCRIPTIONS: Subscription[] = [
 
 test("a dry run lists Gadget's subscriptions from every page and deletes nothing", async () => {
   const { admin, store, calls } = fakeAdmin(SUBSCRIPTIONS);
-  const stale = await deleteStoreSubscriptions(admin, NEW_APP);
+  const stale = await deleteStoreSubscriptions(admin, []);
   assert.deepEqual(stale.map((subscription) => subscription.topic), ["ORDERS_CREATE", "ORDERS_UPDATED"]);
   assert.equal(store.length, 3);
   assert.equal(calls.filter((call) => call.query.includes("webhookSubscriptionDelete")).length, 0);
@@ -66,19 +66,52 @@ test("a dry run lists Gadget's subscriptions from every page and deletes nothing
 
 test("a real run deletes Gadget's subscriptions and keeps the new app's", async () => {
   const { admin, store } = fakeAdmin(SUBSCRIPTIONS);
-  await deleteStoreSubscriptions(admin, NEW_APP, false);
+  await deleteStoreSubscriptions(admin, [], false);
   assert.deepEqual(store.map((subscription) => subscription.uri), [`${NEW_APP}/webhooks/products/update`]);
 });
 
 test("a store with no per-store subscriptions is left alone", async () => {
   const { admin, calls } = fakeAdmin([]);
-  assert.deepEqual(await deleteStoreSubscriptions(admin, NEW_APP, false), []);
+  assert.deepEqual(await deleteStoreSubscriptions(admin, [], false), []);
   assert.equal(calls.length, 1);
+});
+
+// Every kind of address a store's subscriptions can have during a move, and whether the script deletes it
+// when app.example.com was the Gadget app's custom domain and the new app has taken it over.
+const ADDRESSES: [uri: string, deleted: boolean][] = [
+  ["https://my-app.gadget.app/api/webhooks/shopify", true],
+  ["https://my-app--development.gadget.app/api/webhooks/shopify", true],
+  ["https://webhooks.gadget-services.net/shopify/v1/shopifyOrder-update?domain=my-app.gadget.app", true], // framework 1.7 and later
+  ["https://app.gadget.dev/api/webhooks/shopify", true], // the oldest address
+  ["https://app.example.com/api/webhooks/shopify", true],
+  ["https://app.example.com/api/webhooks/shopify/5678", true],
+  ["https://app.example.com/webhooks", false], // the new app, on the same domain
+  ["https://app.example.com/api/webhooks/shopify-orders", false],
+  ["https://other.example.com/api/webhooks/shopify", false], // a domain that isn't in the list
+  ["https://new-app.example.com/webhooks/products/update", false],
+  ["https://gadget.app.example.com/webhooks", false],
+  ["https://hkdk.events/abc123", false], // Hookdeck
+  ["pubsub://my-project:shopify-webhooks", false],
+  ["arn:aws:events:us-east-1::event-source/aws.partner/shopify.com/1234/shopify-webhooks", false],
+];
+
+test("only the addresses Gadget used are deleted, and a custom domain counts only at Gadget's path", async () => {
+  const subscriptions = ADDRESSES.map(([uri], i) => ({ id: `gid://shopify/WebhookSubscription/${i}`, topic: "ORDERS_CREATE", uri }));
+  const { admin, store } = fakeAdmin(subscriptions);
+  const stale = await deleteStoreSubscriptions(admin, ["app.example.com"], false);
+  assert.deepEqual(stale.map((subscription) => subscription.uri), ADDRESSES.filter(([, deleted]) => deleted).map(([uri]) => uri));
+  assert.deepEqual(store.map((subscription) => subscription.uri), ADDRESSES.filter(([, deleted]) => !deleted).map(([uri]) => uri));
+});
+
+test("a custom domain that isn't listed is kept", async () => {
+  const { admin, store } = fakeAdmin([{ id: "gid://shopify/WebhookSubscription/1", topic: "ORDERS_CREATE", uri: "https://app.example.com/api/webhooks/shopify" }]);
+  assert.deepEqual(await deleteStoreSubscriptions(admin, [], false), []);
+  assert.equal(store.length, 1);
 });
 
 test("a userError from Shopify stops the run instead of passing silently", async () => {
   const { admin } = fakeAdmin(SUBSCRIPTIONS, "gid://shopify/WebhookSubscription/1");
-  await assert.rejects(deleteStoreSubscriptions(admin, NEW_APP, false), /ORDERS_CREATE: Webhook subscription does not exist/);
+  await assert.rejects(deleteStoreSubscriptions(admin, [], false), /ORDERS_CREATE: Webhook subscription does not exist/);
 });
 
 test(`the script's GraphQL is valid on Admin API ${API_VERSION}`, async (t) => {

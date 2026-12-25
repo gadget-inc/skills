@@ -16,24 +16,26 @@ from (
   from pg_roles where rolname = current_user
 
   union all
-  -- the owner of a table skips its policies unless the table forces row-level security
+  -- the owner of a table skips its policies unless the table forces row-level security, and so does
+  -- a role that inherits from the owner
   select 2, 'owns tables with row-level security',
     case when count(*) > 0 then 'problem' else 'ok' end,
     case when count(*) > 0
-      then format('%s skips the policies on %s table(s) it owns: %s. Connect as a role that does not own the tables, or run alter table ... force row level security',
+      then format('%s skips the policies on %s table(s), because it owns them or inherits from their owner: %s. Connect as a role that does not own the tables, or run alter table ... force row level security',
         current_user, count(*), string_agg(format('%I.%I', n.nspname, c.relname), ', ' order by n.nspname, c.relname))
       else 'no table with row-level security is owned by this role without force row level security' end
   from pg_class c join pg_namespace n on n.oid = c.relnamespace
   where c.relkind in ('r', 'p') and c.relrowsecurity and not c.relforcerowsecurity
-    and pg_get_userbyid(c.relowner) = current_user
+    and pg_has_role(current_user, c.relowner, 'usage')
     and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_%'
 
   union all
-  -- row-level security with no policy for this role returns no rows, without an error
+  -- row-level security with no policy that lets this role read returns no rows, without an error. A
+  -- restrictive policy, or one for insert, update, or delete only, lets it read nothing
   select 3, 'tables with no policy for this role',
     case when count(*) > 0 then 'problem' else 'ok' end,
     case when count(*) > 0
-      then format('row-level security is on and no policy applies to %s, so reads return 0 rows: %s',
+      then format('row-level security is on and no policy lets %s read, so reads return 0 rows: %s',
         current_user, string_agg(format('%I.%I', n.nspname, c.relname), ', ' order by n.nspname, c.relname))
       else 'every readable table with row-level security has a policy for this role' end
   from pg_class c join pg_namespace n on n.oid = c.relnamespace
@@ -42,17 +44,55 @@ from (
     and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_%'
     and not exists (
       select 1 from pg_policy p
-      where p.polrelid = c.oid
-        and (p.polroles = '{0}' or exists (select 1 from unnest(p.polroles) r where pg_has_role(current_user, r, 'member')))
+      where p.polrelid = c.oid and p.polpermissive and p.polcmd in ('r', '*')
+        and exists (select 1 from unnest(p.polroles) r where r = 0 or pg_has_role(current_user, r, 'usage')) -- 0 is public
     )
     -- a role that skips row-level security sees every row anyway, which check 1 reports
     and not exists (select 1 from pg_roles where rolname = current_user and (rolsuper or rolbypassrls))
-    and pg_get_userbyid(c.relowner) <> current_user
+    -- so does the owner, which check 2 reports, unless the table forces row-level security
+    and (c.relforcerowsecurity or not pg_has_role(current_user, c.relowner, 'usage'))
 
   union all
-  -- tables this role can read with row-level security off, next to tables that have it on
-  select 4, 'readable tables without row-level security',
-    case when count(*) > 0 and exists (select 1 from pg_class where relrowsecurity) then 'info' else 'ok' end,
+  -- a view reads its tables as the view's owner, unless it has security_invoker (Postgres 15 and later),
+  -- and a materialized view holds the rows its owner could read
+  select 4, 'views that skip row-level security',
+    case when count(*) > 0 then 'problem' else 'ok' end,
+    case when count(*) > 0
+      then format('%s view(s) read tables with row-level security and skip the policies: %s. Run alter view ... set (security_invoker = true). For a materialized view, revoke select or filter by store in every query',
+        count(*), string_agg(format('%I.%I', n.nspname, v.relname), ', ' order by n.nspname, v.relname))
+      else 'no view this role can read skips the policies of a table' end
+  from pg_class v join pg_namespace n on n.oid = v.relnamespace
+  where v.oid in (
+    with recursive uses as (
+      select distinct w.ev_class as view_id, d.refobjid as rel_id
+      from pg_rewrite w join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+      where d.refclassid = 'pg_class'::regclass and d.refobjid <> w.ev_class
+    ),
+    -- everything the views this role can read reach, through other views too. stored_id is the
+    -- materialized view on the way, if there is one
+    reads as (
+      select u.view_id, u.rel_id, case when c.relkind = 'm' then c.oid end as stored_id
+      from uses u join pg_class c on c.oid = u.view_id
+      where has_table_privilege(c.oid, 'select')
+      union
+      select u.view_id, u.rel_id, coalesce(reads.stored_id, case when c.relkind = 'm' then c.oid end)
+      from reads join uses u on u.view_id = reads.rel_id join pg_class c on c.oid = u.view_id
+    )
+    select coalesce(reads.stored_id, reads.view_id)
+    from reads
+      join pg_class t on t.oid = reads.rel_id and t.relkind in ('r', 'p') and t.relrowsecurity
+      join pg_class c on c.oid = reads.view_id
+      join pg_roles o on o.oid = c.relowner
+    where reads.stored_id is not null
+      or (not exists (select 1 from unnest(c.reloptions) option where option ~* '^security_invoker=(t|true|y|yes|on|1)$')
+        and (o.rolsuper or o.rolbypassrls or (not t.relforcerowsecurity and pg_has_role(o.oid, t.relowner, 'usage'))))
+  )
+    and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_%'
+
+  union all
+  -- tables this role can read with row-level security off
+  select 5, 'readable tables without row-level security',
+    case when count(*) > 0 then 'info' else 'ok' end,
     case when count(*) > 0
       then format('%s table(s) have row-level security off: %s', count(*),
         string_agg(format('%I.%I', n.nspname, c.relname), ', ' order by n.nspname, c.relname))
@@ -66,7 +106,7 @@ from (
 
   union all
   -- pgvector installed in a schema this role can't use or doesn't search, as on Supabase
-  select 5, 'pgvector reachable',
+  select 6, 'pgvector reachable',
     case
       when e.oid is null then 'ok'
       when not has_schema_privilege(e.extnamespace, 'usage') then 'problem'
@@ -84,7 +124,7 @@ from (
 
   union all
   -- a pooler or proxy listens on another port than Postgres itself
-  select 6, 'port',
+  select 7, 'port',
     'info',
     case
       when inet_server_port() is null then 'connected over a Unix socket'
@@ -92,7 +132,7 @@ from (
       else format('connected on port %s, and Postgres listens on %s: a pooler, proxy, or port mapping is in between. Run the load script and migrations over the direct URL', :'PORT', inet_server_port()) end
 
   union all
-  select 7, 'connections',
+  select 8, 'connections',
     'info',
     format('max_connections %s, %s reserved for superusers, %s in use now, server %s',
       current_setting('max_connections'), current_setting('superuser_reserved_connections'),

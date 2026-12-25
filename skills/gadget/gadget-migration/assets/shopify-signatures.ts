@@ -5,8 +5,10 @@
 // Copy it into your project and call it from whatever framework you use; see
 // references/shopify-signatures.md for the per-framework glue.
 //
-// Every function takes one secret or several. Pass two while you rotate your app's client
-// secret: Shopify says it can take up to an hour before deliveries are signed with the new one.
+// Every function takes your app's client secret (SHOPIFY_API_SECRET), or a list of them. Pass both
+// while you rotate it: Shopify signs with the oldest secret you haven't revoked, so requests keep
+// using the old one until you revoke it. A missing or empty secret throws, so an unset variable
+// shows up as an error in your app and not as a bad signature.
 
 type Secrets = string | readonly string[];
 
@@ -27,10 +29,11 @@ export async function verifyWebhook(
   hmacHeader: string | null | undefined,
   secrets: Secrets
 ): Promise<boolean> {
+  const keys = clientSecrets(secrets);
   if (!hmacHeader) return false;
   const signature = base64ToBytes(hmacHeader.trim());
   if (!signature || signature.length !== 32) return false;
-  return verifyHmac(secrets, signature, rawBody instanceof Uint8Array ? rawBody : new Uint8Array(rawBody));
+  return await verifyHmac(keys, signature, rawBody instanceof Uint8Array ? rawBody : new Uint8Array(rawBody));
 }
 
 export interface QueryOptions {
@@ -49,6 +52,7 @@ export interface QueryOptions {
  * signing the same as two separate parameters.
  */
 export async function verifyQueryHmac(query: string | URLSearchParams, secrets: Secrets, options: QueryOptions = {}): Promise<boolean> {
+  const keys = clientSecrets(secrets);
   const params = typeof query === "string" ? new URLSearchParams(query) : query;
   const hmac = params.get("hmac");
   if (!hmac || !/^[0-9a-f]{64}$/i.test(hmac) || params.getAll("hmac").length > 1) return false;
@@ -75,14 +79,17 @@ export async function verifyQueryHmac(query: string | URLSearchParams, secrets: 
     const formatted = `[${values.map((value) => JSON.stringify(value)).join(", ")}]`;
     pairs.push(`${escapeQueryPart(name, /[&=%]/g)}=${escapeQueryPart(formatted, /[&%]/g)}`);
   }
-  const message = pairs.sort(compareCodeUnits).join("&");
+  const message = pairs.sort(compareBytes).join("&");
 
-  return verifyHmac(secrets, hexToBytes(hmac), encoder.encode(message));
+  return await verifyHmac(keys, hexToBytes(hmac), encoder.encode(message));
 }
 
 function escapeQueryPart(text: string, characters: RegExp): string {
   return text.replace(characters, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
 }
+
+// The parameters Shopify adds to an app proxy request, in the order it signs them
+const PROXY_PARAMS = ["logged_in_customer_id", "path_prefix", "shop", "timestamp"];
 
 /**
  * Verifies the `signature` query parameter on a request Shopify forwarded through your app proxy.
@@ -90,15 +97,13 @@ function escapeQueryPart(text: string, characters: RegExp): string {
  * owns the data you return.
  */
 export async function verifyAppProxySignature(query: string | URLSearchParams, secrets: Secrets, options: QueryOptions = {}): Promise<boolean> {
+  const keys = clientSecrets(secrets);
   const params = typeof query === "string" ? new URLSearchParams(query) : query;
   const signature = params.get("signature");
   if (!signature || !/^[0-9a-f]{64}$/i.test(signature)) return false;
 
-  // Pairs are concatenated with no separator, so one signed string can be split several ways.
-  // Pin the parameters Shopify adds to the shapes Shopify sends, so text can't move between them.
-  for (const key of ["signature", "shop", "timestamp", "logged_in_customer_id"]) {
-    if (params.getAll(key).length > 1) return false;
-  }
+  // the parameters Shopify adds have to arrive once each, in the shapes Shopify sends
+  for (const name of ["signature", ...PROXY_PARAMS]) if (params.getAll(name).length > 1) return false;
   if (!SHOP_DOMAIN.test(params.get("shop") ?? "")) return false;
   if (!/^\d*$/.test(params.get("logged_in_customer_id") ?? "")) return false;
   if (!isFresh(params, options)) return false;
@@ -110,17 +115,31 @@ export async function verifyAppProxySignature(query: string | URLSearchParams, s
     if (key.includes("=")) return false;
     grouped.set(key, [...(grouped.get(key) ?? []), value]);
   }
-  // Shopify's documented example sorts the whole key=value strings and joins them with nothing
-  const message = [...grouped].map(([key, values]) => `${key}=${values.join(",")}`).sort(compareCodeUnits).join("");
+  // Shopify sorts the whole key=value strings and joins them with nothing
+  const message = [...grouped].map(([key, values]) => `${key}=${values.join(",")}`).sort(compareBytes).join("");
+  if (!readsOneWay(message, params)) return false;
 
-  // With no separator, a caller who has one signed URL can fold Shopify's own `shop=` or
-  // `logged_in_customer_id=` pair into a neighbouring parameter and present a second one as real.
-  // That always leaves the name in the signed string twice, so require it exactly once.
-  for (const key of ["shop", "logged_in_customer_id"]) {
-    if (message.split(`${key}=`).length - 1 !== (params.has(key) ? 1 : 0)) return false;
+  return await verifyHmac(keys, hexToBytes(signature), encoder.encode(message));
+}
+
+// Pairs are signed with nothing between them, so a caller who has one signed URL can move text from
+// one parameter to another and present, say, a different logged_in_customer_id under the same
+// signature. This is the check Shopify publishes against that: count the ways the signed string can
+// be split into the parameters Shopify adds, in the order it signs them, and accept exactly one.
+// https://shopify.dev/docs/apps/build/online-store/app-proxies/authenticate-app-proxies
+function readsOneWay(message: string, params: URLSearchParams): boolean {
+  if (PROXY_PARAMS.some((name) => !params.has(name) && message.includes(`${name}=`))) return false;
+  // ways[n] is the number of ways to place the first n parameters in the text read so far
+  const ways = [1];
+  const present = PROXY_PARAMS.filter((name) => params.has(name));
+  for (const match of message.matchAll(new RegExp(`(?=(${present.join("|")})=)`, "g"))) {
+    const name = match[1] ?? "";
+    // `shop=` followed by anything but a store's domain, as in workshop=1, can't be the real one
+    if (name === "shop" && !/^[a-zA-Z0-9][a-zA-Z0-9-]*\.myshopify\.com/.test(message.slice(match.index + "shop=".length))) continue;
+    const i = present.indexOf(name);
+    ways[i + 1] = Math.min((ways[i + 1] ?? 0) + (ways[i] ?? 0), 2);
   }
-
-  return verifyHmac(secrets, hexToBytes(signature), encoder.encode(message));
+  return ways[present.length] === 1;
 }
 
 function isFresh(params: URLSearchParams, options: QueryOptions): boolean {
@@ -148,35 +167,24 @@ export interface VerifiedSessionToken {
   payload: SessionTokenPayload;
 }
 
+export interface TokenOptions {
+  /** your app's client ID (SHOPIFY_API_KEY), which the token has to be addressed to */
+  clientId: string;
+  secrets: Secrets;
+  nowSeconds?: number;
+  /** clock skew to allow. Shopify documents none. Defaults to 10 seconds, like Shopify's own library */
+  leewaySeconds?: number;
+}
+
 /**
  * Verifies a session token (Shopify also calls it an ID token): the JWT App Bridge sends from an
  * embedded app, usually as `Authorization: Bearer <token>` or as the `id_token` query parameter
- * on the first load. Returns null when the token is invalid.
+ * on the first load. Returns null when the token is invalid. For a token from a checkout or
+ * customer account extension, use verifyExtensionToken.
  */
-export async function verifySessionToken(
-  token: string,
-  options: { clientId: string; secrets: Secrets; nowSeconds?: number; leewaySeconds?: number }
-): Promise<VerifiedSessionToken | null> {
-  const parts = token.split(".");
-  if (parts.length !== 3) return null;
-  const [encodedHeader, encodedPayload, encodedSignature] = parts;
-
-  const header = parseJsonSegment(encodedHeader);
-  if (!header || header.alg !== "HS256") return null;
-
-  const signature = base64ToBytes(encodedSignature);
-  if (!signature || signature.length !== 32) return null;
-  if (!(await verifyHmac(options.secrets, signature, encoder.encode(`${encodedHeader}.${encodedPayload}`)))) return null;
-
-  const payload = parseJsonSegment(encodedPayload) as SessionTokenPayload | null;
+export async function verifySessionToken(token: string | null | undefined, options: TokenOptions): Promise<VerifiedSessionToken | null> {
+  const payload = (await verifyToken(token, options)) as SessionTokenPayload | null;
   if (!payload) return null;
-
-  // Shopify documents no clock skew allowance; 10 seconds is what Shopify's own library allows
-  const now = options.nowSeconds ?? Math.floor(Date.now() / 1000);
-  const leeway = options.leewaySeconds ?? 10;
-  if (typeof payload.exp !== "number" || payload.exp <= now - leeway) return null;
-  if (typeof payload.nbf !== "number" || payload.nbf > now + leeway) return null;
-  if (payload.aud !== options.clientId) return null;
 
   const shop = hostname(payload.dest);
   if (!shop || shop !== hostname(payload.iss) || !SHOP_DOMAIN.test(shop)) return null;
@@ -184,9 +192,74 @@ export async function verifySessionToken(
   return { shop, payload };
 }
 
-async function verifyHmac(secrets: Secrets, signature: Uint8Array, message: Uint8Array): Promise<boolean> {
-  // an empty secret (an unset environment variable) fails the check instead of throwing a 500
-  for (const secret of (typeof secrets === "string" ? [secrets] : secrets).filter(Boolean)) {
+export interface ExtensionTokenPayload {
+  /** the store's domain, with no `https://` */
+  dest: string;
+  aud: string;
+  /** `gid://shopify/Customer/<id>`, only when a customer is logged in and the app can read customer data */
+  sub?: string;
+  exp: number;
+  nbf: number;
+  iat: number;
+  jti: string;
+}
+
+export interface VerifiedExtensionToken {
+  /** the store's permanent domain, such as `example.myshopify.com` */
+  shop: string;
+  payload: ExtensionTokenPayload;
+}
+
+/**
+ * Verifies the token `sessionToken.get()` returns in a checkout or customer account UI extension.
+ * Returns null when the token is invalid, and for a token the Shopify admin issued: the admin signs
+ * with the same secret, and its `sub` is a staff user, not a customer.
+ */
+export async function verifyExtensionToken(token: string | null | undefined, options: TokenOptions): Promise<VerifiedExtensionToken | null> {
+  const payload = (await verifyToken(token, options)) as (ExtensionTokenPayload & { iss?: unknown }) | null;
+  if (!payload) return null;
+  if (typeof payload.iss === "string" && payload.iss.endsWith("/admin")) return null;
+
+  const shop = typeof payload.dest === "string" ? payload.dest.replace(/^https:\/\//, "") : "";
+  if (!SHOP_DOMAIN.test(shop)) return null;
+
+  return { shop, payload };
+}
+
+// The checks both kinds of token share: the format, the signature, the dates, and the app it is for
+async function verifyToken(token: string | null | undefined, options: TokenOptions): Promise<object | null> {
+  const keys = clientSecrets(options.secrets);
+  if (!options.clientId) throw new Error("The app's client ID is missing. Check that SHOPIFY_API_KEY is set.");
+
+  // three base64url segments, with no padding
+  const parts = /^([\w-]+)\.([\w-]+)\.([\w-]+)$/.exec(token ?? "");
+  if (!parts) return null;
+  const [, encodedHeader = "", encodedPayload = "", encodedSignature = ""] = parts;
+
+  if (parseJsonSegment(encodedHeader)?.alg !== "HS256") return null;
+  const signature = base64ToBytes(encodedSignature);
+  if (!signature || signature.length !== 32) return null;
+  if (!(await verifyHmac(keys, signature, encoder.encode(`${encodedHeader}.${encodedPayload}`)))) return null;
+
+  const payload = parseJsonSegment(encodedPayload);
+  if (!payload) return null;
+  const now = options.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const leeway = options.leewaySeconds ?? 10;
+  if (typeof payload.exp !== "number" || payload.exp <= now - leeway) return null;
+  if (typeof payload.nbf !== "number" || payload.nbf > now + leeway) return null;
+  if (payload.aud !== options.clientId) return null;
+  return payload;
+}
+
+// Drops empty entries, so [SHOPIFY_API_SECRET, SHOPIFY_API_SECRET_OLD] works when only one is set
+function clientSecrets(secrets: Secrets): string[] {
+  const keys = (typeof secrets === "string" ? [secrets] : [...(secrets ?? [])]).filter(Boolean);
+  if (keys.length === 0) throw new Error("The app's client secret is missing. Check that SHOPIFY_API_SECRET is set.");
+  return keys;
+}
+
+async function verifyHmac(secrets: string[], signature: Uint8Array, message: Uint8Array): Promise<boolean> {
+  for (const secret of secrets) {
     const key = await crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
     // crypto.subtle.verify compares in constant time, so the check leaks no timing information.
     // The copies are ArrayBuffer-backed, which TypeScript 5.9 requires here
@@ -195,9 +268,14 @@ async function verifyHmac(secrets: Secrets, signature: Uint8Array, message: Uint
   return false;
 }
 
-// Array.prototype.sort's default order: compares UTF-16 code units, like Ruby's and Python's sort on ASCII keys
-function compareCodeUnits(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
+// Shopify sorts by UTF-8 bytes. JavaScript's own order differs for some characters outside ASCII, such as emoji
+function compareBytes(a: string, b: string): number {
+  const [x, y] = [encoder.encode(a), encoder.encode(b)];
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const order = (x[i] ?? -1) - (y[i] ?? -1);
+    if (order !== 0) return order;
+  }
+  return 0;
 }
 
 function hexToBytes(hex: string): Uint8Array {

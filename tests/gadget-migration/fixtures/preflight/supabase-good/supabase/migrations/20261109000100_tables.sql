@@ -21,9 +21,9 @@ alter table audit_log enable row level security;
 alter table widget enable row level security;
 revoke all on audit_log, widget from anon, authenticated;
 create policy audit_log_shop_isolation on audit_log to app_server
-  using (shop_id = current_setting('app.shop_id')::bigint);
+  using (shop_id = nullif(current_setting('app.shop_id', true), '')::bigint);
 create policy widget_shop_isolation on widget to app_server
-  using (shop_id = current_setting('app.shop_id')::bigint);
+  using (shop_id = nullif(current_setting('app.shop_id', true), '')::bigint);
 -- security_invoker applies app_server's policies instead of those of the owner, postgres
 create view widget_count_by_shop with (security_invoker = true) as
   select shop_id, count(*) as widgets from widget group by shop_id;

@@ -118,6 +118,8 @@ describe("aws-queues.sh and enqueue against AWS Emulator", { skip }, () => {
     assert.equal(schedule.ScheduleExpressionTimezone, "UTC");
     assert.equal(schedule.ActionAfterCompletion, "DELETE");
     assert.equal(schedule.Target.Arn, "arn:aws:sqs:us-east-1:000000000000:jobs");
-    assert.deepEqual(JSON.parse(schedule.Target.Input), { job: "notifyExternalSystem", payload: { orderId: "1003" } });
+    // the id reaches the worker, and a job Scheduler can't deliver goes to jobs-dlq
+    assert.deepEqual(JSON.parse(schedule.Target.Input), { id: "notify-1003", job: "notifyExternalSystem", payload: { orderId: "1003" } });
+    assert.deepEqual(schedule.Target.DeadLetterConfig, { Arn: "arn:aws:sqs:us-east-1:000000000000:jobs-dlq" });
   });
 });

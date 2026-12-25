@@ -69,7 +69,7 @@ before(async () => {
     await c.query('create table "Session" ("id" text primary key, "shop" text not null)');
     await c.query("create table audit_log (id bigserial primary key, shop_id bigint not null, message text not null)");
     await c.query("alter table audit_log enable row level security");
-    await c.query("create policy audit_log_shop_isolation on audit_log using (shop_id = current_setting('app.shop_id')::bigint)");
+    await c.query("create policy audit_log_shop_isolation on audit_log using (shop_id = nullif(current_setting('app.shop_id', true), '')::bigint)");
     await c.query("insert into audit_log (shop_id, message) values (1, 'a'), (1, 'b'), (2, 'c')");
     // the guide's app_user, word for word
     await c.query("create role app_user login password 'a-long-random-password' nobypassrls");
@@ -99,15 +99,15 @@ describe("the admin user and row-level security", { skip }, () => {
     assert.match(report, /role bypasses row-level security\s+\| problem/);
   });
 
-  it("gives app_user one store's rows, and an error with no store set, and db-check.sql passes it", async () => {
+  it("gives app_user one store's rows, and none with no store set, and db-check.sql passes it", async () => {
     await as(APP, async (c) => {
-      await assert.rejects(c.query("select * from audit_log"), /unrecognized configuration parameter "app.shop_id"/);
+      assert.deepEqual((await c.query("select * from audit_log")).rows, []);
       await c.query("begin");
       await c.query("select set_config('app.shop_id', '1', true)");
       assert.equal((await c.query("select count(*)::int as n from audit_log")).rows[0].n, 2);
       await c.query("commit");
       // the same connection after a transaction set the store: the setting is now an empty string
-      await assert.rejects(c.query("select * from audit_log"), /invalid input syntax for type bigint: ""/);
+      assert.deepEqual((await c.query("select * from audit_log")).rows, []);
     });
     const report = dbCheck("app_user", "a-long-random-password");
     assert.doesNotMatch(report, /\| problem \|/);

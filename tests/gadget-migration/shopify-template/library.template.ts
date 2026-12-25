@@ -8,6 +8,7 @@ import type { AddressInfo } from "node:net";
 import { after, before, beforeEach, describe, it, mock } from "node:test";
 import {
   verifyAppProxySignature,
+  verifyExtensionToken,
   verifyQueryHmac,
   verifySessionToken,
   verifyWebhook,
@@ -155,7 +156,7 @@ describe("authenticate.webhook", () => {
     assert.equal(await statusOf(shopify.authenticate.webhook(new Request("https://app.example.com/webhooks"))), 405);
   });
 
-  it("refreshes a token that is about to expire inside the webhook request, and answers 500 when the refresh token is retired", async () => {
+  it("refreshes a token that is about to expire inside the webhook request, returns no session when the refresh token is retired, and answers 500 to any other failed refresh", async () => {
     await storeMovedSession({ accessToken: "shpat_old", expires: minutes(4), refreshToken: "shprt_old", refreshTokenExpires: minutes(60 * 24 * 80) });
     respond = () => ({ status: 200, body: tokenResponse });
     const context = await shopify.authenticate.webhook(webhookRequest(body));
@@ -164,7 +165,13 @@ describe("authenticate.webhook", () => {
 
     await storeMovedSession({ accessToken: "shpat_old", expires: minutes(4), refreshToken: "shprt_retired", refreshTokenExpires: minutes(60 * 24 * 80) });
     respond = () => RETIRED;
-    // the delivery fails although its HMAC is valid, so Shopify retries it and then gives up
+    // version 4.0.2 answered 500 here. From 4.0.3 on, the route runs with no session
+    const retired = await shopify.authenticate.webhook(webhookRequest(body));
+    assert.equal(retired.shop, SHOP);
+    assert.equal(retired.session, undefined);
+    assert.equal(retired.admin, undefined);
+
+    respond = () => ({ status: 429, body: {} });
     assert.equal(await statusOf(shopify.authenticate.webhook(webhookRequest(body))), 500);
   });
 });
@@ -575,5 +582,43 @@ describe("verifySessionToken and the library's decodeSessionToken", () => {
 
   it("differ on a token whose iss and dest name different stores, which only the skill rejects", async () => {
     assert.deepEqual(await both(jwt({ dest: "https://other.myshopify.com" })), { skill: false, library: true });
+  });
+});
+
+describe("verifyExtensionToken and the library's authenticate.public.checkout and customerAccount", () => {
+  const jwt = (overrides: object, secret = SECRET) => {
+    const now = Math.floor(Date.now() / 1000);
+    const payload = { dest: SHOP, aud: API_KEY, sub: "gid://shopify/Customer/5", exp: now + 300, nbf: now, iat: now, jti: "j", ...overrides };
+    const segment = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    const unsigned = `${segment({ alg: "HS256", typ: "JWT" })}.${segment(payload)}`;
+    return `${unsigned}.${createHmac("sha256", secret).update(unsigned).digest("base64url")}`;
+  };
+  const all = async (token: string) => {
+    const request = () => new Request("https://app.example.com/api/extension", { headers: { authorization: `Bearer ${token}`, origin: "https://extensions.shopifycdn.com" } });
+    const accepts = async (surface: "checkout" | "customerAccount") => (await statusOf(shopify.authenticate.public[surface](request()))) === "resolved";
+    return {
+      skill: (await verifyExtensionToken(token, { clientId: API_KEY, secrets: SECRET })) !== null,
+      checkout: await accepts("checkout"),
+      customerAccount: await accepts("customerAccount"),
+    };
+  };
+  const accepted = { skill: true, checkout: true, customerAccount: true };
+  const rejected = { skill: false, checkout: false, customerAccount: false };
+
+  it("agree on tokens with and without a customer, and on expired, early, and forged ones", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    assert.deepEqual(await all(jwt({})), accepted);
+    assert.deepEqual(await all(jwt({ sub: undefined })), accepted);
+    assert.deepEqual(await all(jwt({ exp: now - 15 })), rejected);
+    assert.deepEqual(await all(jwt({ nbf: now + 30 })), rejected);
+    assert.deepEqual(await all(jwt({}, "other-secret")), rejected);
+  });
+
+  it("differ on a token the admin issued, which only the skill rejects", async () => {
+    assert.deepEqual(await all(jwt({ iss: `https://${SHOP}/admin`, dest: `https://${SHOP}`, sub: "42" })), { ...accepted, skill: false });
+  });
+
+  it("differ on a token for another app, which only the skill rejects", async () => {
+    assert.deepEqual(await all(jwt({ aud: "another-app" })), { ...accepted, skill: false });
   });
 });

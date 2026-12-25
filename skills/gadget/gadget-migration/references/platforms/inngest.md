@@ -25,7 +25,7 @@ node path/to/skills/gadget-migration/scripts/preflight.ts path/to/new-app --plat
 | `inngest/cron-synced-early` | A cron function served unconditionally. It runs as soon as production syncs, before the cutover. |
 | `inngest/negative-priority` | A `priority.run` that can return a negative number, which delays a run even on an empty queue. |
 | `inngest/account-scope` | `scope: "account"`, which shares the limit with staging. |
-| `inngest/max-runtime` | No `checkpointing.maxRuntime`. The default is 10 seconds in 4.26.2 and unlimited in the docs. |
+| `inngest/max-runtime` | No `checkpointing.maxRuntime`. The default for `serve` is 10 seconds in 4.28.1, though the docs say unlimited. |
 | `inngest/dev-flag-in-config` | `INNGEST_DEV` in a Dockerfile, `fly.toml`, `render.yaml`, or other deploy config. |
 | `inngest/large-payload` | A whole webhook payload sent as event data. The Dev Server accepts 3 MiB, and Inngest Cloud's limit depends on your plan ([limits page](https://www.inngest.com/docs/durable-execution/limits)). |
 
@@ -146,7 +146,7 @@ export const functions = [
   notifyExternalSystemFn,
   notifyExternalSystemOfUpdateFn,
   pruneAuditLogs,
-  // Inngest runs a cron as soon as production syncs it. Set INNGEST_SCHEDULES=on in the cutover's "Move scheduled work" step, then sync.
+  // Inngest runs a cron as soon as production syncs it. Set INNGEST_SCHEDULES=on in the cutover's Move tokens step, then sync.
   ...(process.env.INNGEST_SCHEDULES === "on" ? [pruneAuditLogsSchedule] : []),
 ];
 ```
@@ -200,7 +200,7 @@ export async function enqueue(name: string, shopId: bigint | string, data: Recor
 }
 ```
 
-``await enqueue("app/order.created", shopId, { orderId: order.id }, { id: `order-created-${order.id}` })`` replaces ``api.enqueue(api.notifyExternalSystem, { orderId }, { id: `order-created-${order.id}`, queue: { name: `external-${shopId}`, maxConcurrency: 2 } })``. The queue moves to the function's `concurrency`, so the call no longer names it. Write the records before it with `createMany` and `skipDuplicates: true`, as the main guide's [Move action code to plain functions](https://docs.gadget.dev/guides/moving-to-another-platform#move-action-code-to-plain-functions) does, so a retry after a failed send skips the writes and reaches the send instead of failing on the order's id. An `api.enqueue` that ran only when the write changed something, such as after `record.changed("financialStatus")`, can't move after the commit, because a retry after a failed send finds nothing changed and sends nothing. Insert it into the outbox from [actions-and-transactions.md](../actions-and-transactions.md#a-job-that-must-never-be-lost) inside the transaction, and have `drainOutbox` call `enqueue` with `id: job.id`.
+``await enqueue("app/order.created", shopId, { orderId: order.id }, { id: `order-created-${order.id}` })`` replaces ``api.enqueue(api.notifyExternalSystem, { orderId }, { id: `order-created-${order.id}`, queue: { name: `external-${shopId}`, maxConcurrency: 2 } })``. The queue moves to the function's `concurrency`, so the call no longer names it. Write the records before it with Prisma's `createMany` and `skipDuplicates: true`, so a retry after a failed send skips the writes and reaches the send instead of failing on the order's id. An `api.enqueue` that ran only when the write changed something, such as after `record.changed("financialStatus")`, can't move after the commit, because a retry after a failed send finds nothing changed and sends nothing. Insert it into the outbox from [actions-and-transactions.md](../actions-and-transactions.md#a-job-that-must-never-be-lost) inside the transaction, and have `drainOutbox` call `enqueue` with `id: job.id`.
 
 ### Re-creating jobs Gadget had scheduled
 
@@ -247,15 +247,16 @@ The event id makes a second run of the script within 24 hours send nothing new. 
 
 ## Cutover
 
-The order in [cutover.md](../cutover.md) and the guide's [Cut over to the new platform](https://docs.gadget.dev/guides/moving-to-another-platform/inngest#cut-over-to-the-new-platform) hold. What changes with Inngest:
+The order in [cutover.md](../cutover.md) and the guide's [Cut over to the new platform](https://docs.gadget.dev/guides/moving-to-another-platform/inngest#cut-over-to-the-new-platform) hold. The bold names are the main guide's steps. What changes with Inngest:
 
-- **Before the day:** deploy with `INNGEST_SCHEDULES` unset, sync production, and check in the dashboard that the cron functions aren't listed.
-- **Move scheduled work:** turn off Gadget's scheduler triggers, set `INNGEST_SCHEDULES=on`, deploy, and sync. Then run `scripts/requeue-scheduled-jobs.ts` on the host.
-- **Drain Gadget:** a webhook that reached both apps around the switch can queue the same job in each, because the event `id` only drops duplicates inside Inngest. Only the job itself can make the second run harmless, such as by sending the external system a full update keyed on the order id, as [background-jobs.md](../background-jobs.md#retries) describes.
+- **Prepare:** deploy with `INNGEST_SCHEDULES` unset, sync production, and check in the dashboard that the cron functions aren't listed.
+- **Prepare to stop Gadget:** turn off Gadget's scheduler triggers, run `scripts/requeue-scheduled-jobs.ts` on the host, and cancel the same jobs in Gadget.
+- **Drain and stop Gadget:** a webhook that reached both apps around the switch can queue the same job in each, because the event `id` only drops duplicates inside Inngest. Only the job itself can make the second run harmless, such as by sending the external system a full update keyed on the order id, as [background-jobs.md](../background-jobs.md#retries) describes.
+- **Move tokens:** set `INNGEST_SCHEDULES=on`, deploy, and sync, once the jobs that call Shopify have a token.
 - **Moving back:** unset `INNGEST_SCHEDULES`, deploy, sync, and turn Gadget's scheduler triggers back on. Events already sent still run in Inngest.
 
 ## What wasn't verified
 
 Run with `inngest` 4.26.2 against the `inngest-cli` 1.51.0 Dev Server, served through the `inngest/remix` handler: the functions file, `enqueue`, and the requeue script, including the shared limit across two functions, priority, `ts`, duplicate ids, `NonRetriableError` with `onFailure`, `singleton`, the cron hand-off, and `INNGEST_SCHEDULES`. All blocks typecheck with TypeScript 5.9.3. The failure signatures were reproduced there, except the `504` row, which comes from the guide.
 
-Not run, because they need an Inngest Cloud account: syncs, the dashboard's Rerun, branch environments, the plan's step and event-size caps (from the [limits page](https://www.inngest.com/docs/durable-execution/limits) and the guide), and whether Cloud archives a cron function that a later sync leaves out. The Dev Server passes the cron handler an `inngest/scheduled.timer` event with `ts`, which the example relies on, although Inngest's docs say a cron handler gets no event. The retry delays are the guide's Dev Server measurement; Inngest doesn't publish them.
+Not run, because they need an Inngest Cloud account: syncs, the dashboard's Rerun, branch environments, the plan's step and event-size caps (from the [limits page](https://www.inngest.com/docs/durable-execution/limits) and the guide), and whether Cloud archives a cron function that a later sync leaves out. The Dev Server passes the cron handler an `inngest/scheduled.timer` event with `ts`, which the example relies on and Inngest's [scheduled functions page](https://www.inngest.com/docs/durable-execution/guides-and-advanced/events-and-triggers/schedules-and-delayed-starts) documents. Retries wait 15 seconds, 30 seconds, then 1, 2, 5, 10, 20, and 40 minutes, 1 hour, and 2 hours from then on, plus up to 30 seconds each, from Inngest's [backoff table](https://github.com/inngest/inngest/blob/main/pkg/backoff/backoff.go). With `retries: 6`, the last attempt starts 19 to 22 minutes after the first, where Gadget's took about a minute.

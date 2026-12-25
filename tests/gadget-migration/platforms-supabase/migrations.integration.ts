@@ -106,10 +106,17 @@ describe("supabase.md migration set on Supabase's Postgres image", () => {
     assert.deepEqual(result, { events: ["orderCreated", "orderPaid"], widgets: ["same direction", "right angle"], counts: [{ shop_id: "222", widgets: 2 }] });
   });
 
-  it("fails a query with no store set, and a write for another store", async (t) => {
+  it("returns no rows with no store set, and fails a write for another store", async (t) => {
     if (skip) return t.skip(skip);
-    // a fresh connection never had the setting; a pooled one had it set by an earlier transaction
-    await assert.rejects(server.query("select count(*) from audit_log"), /unrecognized configuration parameter "app.shop_id"|invalid input syntax for type bigint: ""/);
+    // a fresh connection never had the setting, so it's null; on a pooled one an earlier transaction left it empty
+    const fresh = new pg.Client({ connectionString: serverUrl });
+    await fresh.connect();
+    assert.deepEqual((await fresh.query("select count(*)::int as n from audit_log")).rows, [{ n: 0 }]);
+    await fresh.end();
+    const reused = await server.connect();
+    await reused.query("begin; select set_config('app.shop_id', '222', true); commit");
+    assert.deepEqual((await reused.query("select count(*)::int as n from audit_log")).rows, [{ n: 0 }]);
+    reused.release();
     await assert.rejects(
       withShop(server, "222", (c) => c.query("insert into audit_log (shop_id, event) values (111, 'forged')")),
       /new row violates row-level security policy for table "audit_log"/
@@ -189,10 +196,13 @@ describe("supabase.md migration set on Supabase's Postgres image", () => {
     await admin.query(sql("supabase/cron/schedule.sql"));
     await admin.query(sql("supabase/cron/schedule.sql"));
     const { rows } = await admin.query("select jobname, schedule, command from cron.job order by jobname");
-    assert.deepEqual(rows.map((r) => [r.jobname, r.schedule]), [["enqueue-prune-audit-logs", "0 2 * * *"], ["prune-cron-history", "30 3 * * *"]]);
+    assert.deepEqual(rows.map((r) => [r.jobname, r.schedule]), [["enqueue-reconcile-shops", "0 * * * *"], ["prune-audit-logs", "0 2 * * *"], ["prune-cron-history", "30 3 * * *"]]);
+    await admin.query("insert into audit_log (shop_id, event, created_at) values (111, 'old', now() - interval '91 days'), (222, 'old', now() - interval '91 days'), (222, 'recent', now() - interval '89 days')");
     for (const row of rows) await admin.query(row.command);
+    // postgres runs the job, so it deletes every store's old rows and keeps the rest
+    assert.deepEqual((await admin.query("select event from audit_log where event in ('old', 'recent')")).rows, [{ event: "recent" }]);
     const message = await admin.query("select message from pgmq.read('scheduled', 30, 1)");
-    assert.deepEqual(message.rows, [{ message: { job: "pruneAuditLogs" } }]);
+    assert.deepEqual(message.rows, [{ message: { job: "reconcileShops" } }]);
   });
 
   it("locks the template's Session table to the server", async (t) => {

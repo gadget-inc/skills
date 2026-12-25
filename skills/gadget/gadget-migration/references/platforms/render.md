@@ -29,7 +29,7 @@ node path/to/skills/gadget-migration/scripts/preflight.ts path/to/new-app --plat
 | `render/env-group-secret`, `render/env-group-reference` | `sync: false` in a Blueprint environment group (never set), or a group that references a database or service (fails validation) | |
 | `render/region` | A service that reads a database or service in another region | |
 | `render/free-plan`, `render/disk` | `plan: free` on a production service or database, whose limits are on [Render's free instance page](https://render.com/docs/free), and a persistent disk used as file storage | |
-| `render/cron-job` | Every cron job: it runs from the moment a sync creates it | Add it in the cutover step only |
+| `render/cron-job` | Every cron job: it runs from the moment a sync creates it | Add it in the cutover's **Move tokens** step only |
 | `render/workflows-start` | `startTask` called outside a rate-limited queue job, so a burst over the workspace's [start limit](https://render.com/docs/workflows-limits#api-rate-limits) gets `429` errors nothing retries | Copy the slug from the task's page in the dashboard |
 | `render/blueprint-unreadable` | A `render.yaml` the script can't parse | Validate it as `render-blueprints` describes, or against the JSON schema at https://render.com/schema/render.yaml.json, which needs no login |
 
@@ -37,7 +37,7 @@ Three checks need Render itself:
 
 - **The worker heard its eviction warning:** `render logs --resources <worker-service-id> --text "Eviction policy" --limit 5` prints nothing on a correct Key Value. BullMQ logs the warning once per connection.
 - **A limit that must hold during deploys:** `render kv-cli my-app-queue`, then `HGET bull:external:meta concurrency`. It prints the global concurrency, or nothing when the only limit is each worker's `concurrency` option, which the deploy overlap doubles.
-- **Outbound addresses for Shopify's allowlist:** the service's **Connect** > **Outbound** tab lists them. Add them as addresses or ranges next to Gadget's ASN; they need no ASN or country ([IP allowlists](https://docs.gadget.dev/guides/moving-to-another-platform/render#ip-allowlists)).
+- **Outbound addresses for Shopify's allowlist:** the service's **Connect** > **Outbound** tab lists them. Add them as addresses or ranges next to Gadget's ASN; they need no ASN or country. Render's own ASN, `397273`, doesn't announce ranges such as Oregon's `216.24.60.0/24`, which come from Amazon's `16509` ([IP allowlists](https://docs.gadget.dev/guides/moving-to-another-platform/render#ip-allowlists)).
 
 ## Failure signatures
 
@@ -48,13 +48,13 @@ Three checks need Render itself:
 | ``The table `public.Session` does not exist in the current database.`` on the first request | `dockerCommand: npm run start` replaced the template's `docker-start`, and no `preDeployCommand` runs migrations | `preDeployCommand: npx prisma migrate deploy` on the web service |
 | `prepared statement "s0" already exists` through `connectionPoolString` | Render doesn't publish its PgBouncer version, and its pool string has no query string for `pgbouncer=true` | Add the parameter in code, as in [Connect through the connection pool](https://docs.gadget.dev/guides/moving-to-another-platform/render#connect-through-the-connection-pool) |
 | `job stalled more than allowable limit` after two deploys close together, or after an environment group edit | Each deploy killed a job that outlived the shutdown delay, and a group edit redeploys every linked service with auto-deploy on | Jobs shorter than `maxShutdownDelaySeconds`, or a Workflows task ([Check your host's time limits](https://docs.gadget.dev/guides/moving-to-another-platform/render#check-your-host-s-time-limits)) |
-| `Failed to run task:` from `startTask`, a `ClientError` with `statusCode` `429` | More starts a minute than the workspace's limit, which depends on its plan ([API rate limits](https://render.com/docs/workflows-limits#api-rate-limits)). Render rejects them instead of queuing | Start runs from a rate-limited queue, as in the example below |
+| `Failed to run task:` from `startTask`, a `ClientError` with `statusCode` `429` | More starts than the workspace's limit, 50 a minute on Hobby and 150 a second on Pro or higher ([API rate limits](https://render.com/docs/workflows-limits#api-rate-limits)). Render rejects them instead of queuing | Start runs from a rate-limited queue, as in the example below |
 
 ## Complete examples
 
 ### A Blueprint with production and staging
 
-The guide's Blueprint has production only. This one adds a staging environment with its own database, Key Value, and Shopify app. Validate it as `render-blueprints` describes; the JSON schema at https://render.com/schema/render.yaml.json needs no login.
+Each environment has its own database, Key Value, and Shopify app. Validate it as `render-blueprints` describes; the JSON schema at https://render.com/schema/render.yaml.json needs no login.
 
 ```yaml
 # in render.yaml
@@ -106,7 +106,7 @@ projects:
                 fromService: { type: keyvalue, name: my-app-queue, property: connectionString }
               - fromGroup: my-app-config
               - fromGroup: my-app-secrets
-          # add in the cutover's Move scheduled work step, not before
+          # add in the cutover's Move tokens step, not before. The enqueue script is in common.md
           - type: cron
             name: my-app-prune-audit-logs
             runtime: docker
@@ -190,7 +190,7 @@ The cron job only adds a job, so Render's one copy at a time covers that script 
 
 ### Start Workflows runs under the start limit
 
-The guide says to start each Render Workflows run from a queued job, because Render rejects starts over its per-minute limit with a `429` instead of queuing them. With BullMQ, for example, the nightly cron job calls `queueReconciliations` with the 300 store ids, and this worker starts the runs at most 40 a minute. Keep `max` below your workspace's start limit, which depends on its plan ([API rate limits](https://render.com/docs/workflows-limits#api-rate-limits)). BullMQ keeps the limiter in Redis, so it holds across every worker instance, including the old one during a deploy:
+Start each Render Workflows run from a queued job, because Render rejects starts over its limit with a `429` instead of queuing them. The limit is 50 a minute on Hobby and 150 a second on Pro or higher ([API rate limits](https://render.com/docs/workflows-limits#api-rate-limits)). With BullMQ, for example, the nightly cron job calls `queueReconciliations` with every store's id, and this worker starts at most 40 runs a minute, which fits Hobby. Raise `max` on a higher plan. A workflow service runs only on the `node` and `python` runtimes, so it can't reuse the app's Dockerfile. BullMQ keeps the limiter in Redis, so it holds across every worker instance, including the old one during a deploy:
 
 ```typescript
 // in app/jobs/reconcile-all-shops.server.ts
@@ -249,7 +249,7 @@ export function startWorkflowStartsWorker() {
 }
 ```
 
-Build the day from the run's scheduled time, not the clock. With `new Date()`, a run that starts or retries after midnight takes the next day's job ids and idempotency keys, so that store runs twice, and the next night's real run finds its ids taken and starts nothing. Change the hour in `scheduledDay` with the cron's `schedule`, and pass the day on from the cron script to anything else that builds an id from it, as the guide's [Replace scheduled actions](https://docs.gadget.dev/guides/moving-to-another-platform/render#replace-scheduled-actions) does for `startShopReconciliation`.
+Build the day from the run's scheduled time, not the clock. With `new Date()`, a run that starts or retries after midnight takes the next day's job ids and idempotency keys, so that store runs twice, and the next night's real run finds its ids taken and starts nothing. Change the hour in `scheduledDay` with the cron's `schedule`, and pass the day on from the cron script to anything else that builds an id from it.
 
 A concurrency limit needs the same treatment. Each worker's `concurrency` option counts only its own jobs, so a deploy doubles it for a minute, and the old instance keeps finishing jobs for up to `maxShutdownDelaySeconds`. Set the limit on the queue once, such as `await externalQueue.setGlobalConcurrency(10)` when the worker starts: BullMQ stores it in `bull:external:meta`, and every instance shares it.
 
@@ -257,10 +257,10 @@ A concurrency limit needs the same treatment. Each worker's `concurrency` option
 
 The order in [cutover.md](../cutover.md) holds. On Render, per [Cut over to the new platform](https://docs.gadget.dev/guides/moving-to-another-platform/render#cut-over-to-the-new-platform):
 
-- **Backfill:** `render jobs create <worker-service-id> --start-command "npm run backfill"` runs it inside Render with the worker's latest build and variables, which Shopify's allowlist accepts. A one-off job runs up to 30 days, and a deploy of the worker doesn't stop it.
-- **Load records** from a **PostgreSQL dump (.sql)** exported to a ZIP or S3, over the database's external URL on port 5432, not the pool URL on 6432, with your address on the IP allow list only for the load ([Load your records](https://docs.gadget.dev/guides/moving-to-another-platform/render#load-your-records)).
-- **Move scheduled work:** add the cron services to `render.yaml` and sync in this step. The preflight lists each one as `render/cron-job`.
-- **Before `shopify app deploy`:** the custom domain shows as verified, and `curl -sSf https://app.example.com/healthz` succeeds, which also proves the certificate.
+- **Prepare, the backfill:** `render jobs create <worker-service-id> --start-command "npm run backfill"` runs it inside Render with the worker's latest build and variables, which Shopify's allowlist accepts. A one-off job runs up to 30 days, and a deploy of the worker doesn't stop it.
+- **Prepare and Catch up, loading records** from a **PostgreSQL dump (.sql)** exported to a ZIP or S3, over the database's external URL on port 5432, not the pool URL on 6432, with your address on the IP allow list only for the load ([Load your records](https://docs.gadget.dev/guides/moving-to-another-platform/render#load-your-records)).
+- **Move tokens:** once the jobs that call Shopify have a token, add the cron services to `render.yaml` and sync in this step. The preflight lists each one as `render/cron-job`.
+- **Switch URLs and webhooks:** before `shopify app deploy`, the custom domain shows as verified, and `curl -sSf https://app.example.com/healthz` succeeds, which also proves the certificate.
 - **During the switch:** don't edit an environment group. Render redeploys every linked service with auto-deploy on, and each worker gets at most `maxShutdownDelaySeconds` to finish its jobs.
 - **Rolling back:** a dashboard rollback redeploys an earlier build with that deploy's variables and turns off auto-deploy for the service. It doesn't touch the database, so migrations stay applied. Turn auto-deploy back on once the fix ships ([Moving back](../cutover.md#moving-back)).
 

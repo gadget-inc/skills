@@ -18,7 +18,7 @@ ggt pull --app my-app --env production
 node path/to/skills/gadget-migration/scripts/inventory.ts . > MIGRATION_INVENTORY.md
 ```
 
-`scripts/inventory.ts` needs Node 22.18+ or 23.6+ and no dependencies. It lists every model with its field types, a suggested table name, which fields to export and which Shopify can backfill, the fields that need extra steps, relationships, computed views, actions with their triggers, `api.enqueue` calls and their options, scheduled actions, HTTP routes, roles and Gelly filters, frontend hooks, every extension with its type, environment variables, and the webhook topics and URLs in `shopify.app.toml`. Each section names the reference below that covers it. It scans action and frontend files as text, so confirm what it reports against the code.
+`scripts/inventory.ts` needs Node 22.18+ or 23.6+ and no dependencies. It lists every model with its field types, a suggested table name, which fields to export and which Shopify can backfill, the fields that need extra steps, relationships, computed views, actions with their triggers, `api.enqueue` calls and their options, scheduled actions, HTTP routes, roles and Gelly filters, frontend hooks, every extension with its type, environment variables, and the webhook topics and URLs in `shopify.app.toml`. Each section names the reference below that covers it. It scans code as text, so confirm what it reports against the code. When it can't read something, it lists that under **Completeness** and exits with 1, so cover those parts by hand.
 
 ## Order of work
 
@@ -86,8 +86,8 @@ Plan around these. They are true today and may change:
 
 - `scripts/inventory.ts`: the inventory above
 - `scripts/preflight.ts`: checks the new app's code and config (`render.yaml`, `fly.toml`, `wrangler.jsonc`, `vercel.json`, `.railway/railway.ts`, ECS task definitions, `gcloud`, `aws`, and `az` scripts, the Dockerfile, Prisma migrations, Supabase migrations, Inngest and Trigger.dev code) for the pitfalls in `references/platforms/`, with the error each one causes and its fix. Node 22.18+ or 23.6+, no dependencies: `node scripts/preflight.ts path/to/new-app`
-- `scripts/db-check.sql`: run with `psql "$DATABASE_URL" -f scripts/db-check.sql` as the app's own role. It reports a role that skips row-level security, tables it owns, tables with no policy for it, pgvector it can't reach, a pooler in the way, and the connection limit.
-- `assets/shopify-signatures.ts`: webhook HMAC, OAuth `hmac`, app proxy `signature`, and session token verification with Web Crypto only. Copy it into the new app unchanged.
+- `scripts/db-check.sql`: run with `psql "$DATABASE_URL" -f scripts/db-check.sql` as the app's own role. It reports a role that skips row-level security, tables it owns, tables with no policy for it, views that skip the policies, pgvector it can't reach, a pooler in the way, and the connection limit.
+- `assets/shopify-signatures.ts`: webhook HMAC, OAuth `hmac`, app proxy `signature`, session token, and checkout and customer account extension token verification with Web Crypto only. Copy it into the new app unchanged.
 - `assets/bigcommerce-signed-payload.ts`: verifies BigCommerce's `signed_payload_jwt` with Web Crypto only.
 - `references/*.md`: one file per step, each with code and the pitfalls that step tends to hit
 - `references/platforms/*.md`: one file per platform or service with a Gadget guide, plus `common.md` for what they share

@@ -35,7 +35,7 @@ It reads every `fly.toml` and `fly.<name>.toml` at the root. Validate each confi
 | `fly-io/web-shutdown` | A Redis connection the web server opens and never closes on `SIGTERM`, with `kill_timeout` over 30 seconds | |
 | `fly-io/ioredis-family` | ioredis before 5.8.2 without `family` in its options, which can't resolve Fly.io's IPv6-only private addresses. A warning, because a Redis URL that ends with `?family=6` also fixes it and the script can't see the URL | `fly ssh console -C "node -p 'new URL(process.env.REDIS_URL).search'"` prints `?family=6` when the URL sets it |
 | The role the app connects as | `fly-user` owns the tables, so row-level security does nothing for it | `fly ssh console -C "node -p 'new URL(process.env.DATABASE_URL).username'"` prints the user without the password. Then run `scripts/db-check.sql` as that user through `fly mpg proxy <cluster-id>` |
-| Postgres version | A cluster created on a major version other than 17, which can't be upgraded in place | `psql "$DIRECT_DATABASE_URL" -c "show server_version"` |
+| Postgres version | A cluster on a major version older than the database your records or dump come from. Fly.io offers 16, 17, and 18, with 18 on v2 clusters only, and a cluster can't be upgraded in place ([Managed Postgres](https://docs.fly.io/postgres)) | `psql "$DIRECT_DATABASE_URL" -c "show server_version"` |
 | Redis eviction | Upstash with eviction on deletes queued jobs | `fly redis status my-app-queue` should show `Eviction` as `Disabled` |
 | Static egress addresses | No fixed outbound address, or fewer pairs than Machines over 64 per region | `fly ips list --app my-app` lists the egress pairs and prints a warning when a region needs more |
 | Certificate before DNS | A domain moved from Gadget has no certificate until Fly.io can verify it | `fly certs check app.example.com` shows the certificate as issued before you change DNS |
@@ -60,7 +60,7 @@ It reads every `fly.toml` and `fly.<name>.toml` at the root. Validate each confi
 
 ## Complete examples
 
-These are Shopify's React Router template with Prisma and BullMQ, with the worker and its shutdown from [common.md](common.md#run-a-bullmq-worker-that-drains-on-deploy). Production and staging are separate apps, each with its own database, Redis, and Shopify app. Secrets (`SHOPIFY_API_SECRET`, `DATABASE_URL`, `DIRECT_DATABASE_URL`, `REDIS_URL`) are set with `fly secrets set --stage`, never in these files.
+These are Shopify's React Router template with Prisma and BullMQ, with the queues, the worker, and its shutdown from [common.md](common.md#run-a-bullmq-worker-that-drains-on-deploy). Production and staging are separate apps, each with its own database, Redis, and Shopify app. Secrets (`SHOPIFY_API_SECRET`, `DATABASE_URL`, `DIRECT_DATABASE_URL`, `REDIS_URL`) are set with `fly secrets set --stage`, never in these files.
 
 ```toml
 # in fly.toml
@@ -94,7 +94,7 @@ kill_timeout = 300
   web = "npm run start"
   # the worker bundle from common.md's build:worker
   worker = "node build/worker.js"
-  # add this group in the cutover's "Move scheduled work" deploy, not before
+  # add this group in the deploy for the cutover's Move tokens step, not before
   cron = "supercronic /app/crontab"
 
 [http_service]
@@ -180,7 +180,7 @@ CMD ["npm", "run", "start"]
 0 2 * * * node /app/build/enqueue-prune-audit-logs.js
 ```
 
-The cron line runs the guide's [enqueue script](https://docs.gadget.dev/guides/moving-to-another-platform/fly-io#replace-scheduled-actions), compiled. Supercronic waits only for that script, so the job the worker runs takes the transaction-level advisory lock from [background-jobs.md](../background-jobs.md#scheduled-actions), as the guide's section says. This `package.json` extends [common.md](common.md#run-a-bullmq-worker-that-drains-on-deploy)'s `build:worker` to bundle both files, with `esbuild` under `dependencies`:
+The cron line runs [common.md](common.md#queue-a-scheduled-job-from-the-hosts-cron)'s `scripts/enqueue-prune-audit-logs.ts`, compiled. Supercronic waits only for that script, so the job the worker runs takes the transaction-level advisory lock from [background-jobs.md](../background-jobs.md#scheduled-actions). This `package.json` bundles both files in one `build:worker`, with `esbuild` under `dependencies`:
 
 ```json
 // in package.json
@@ -220,25 +220,26 @@ Creating one environment, in order. Run it once with `my-app` in the production 
 
 ```bash
 fly apps create my-app --org my-app-production          # never fly launch
-fly mpg create --name my-app-db --org my-app-production --region iad --pg-major-version 17 --volume-size 20
+fly mpg create --name my-app-db --org my-app-production --region iad --plan Basic --pg-major-version 17 --volume-size 20
 fly mpg users create <cluster-id> --username my-app --role writer
-fly mpg attach <cluster-id> --app my-app --username my-app   # DATABASE_URL, through PgBouncer, as a user that doesn't own the tables
+fly mpg attach <cluster-id> --app my-app --username my-app --hide-connection-string   # DATABASE_URL, through PgBouncer, as a user that doesn't own the tables
 fly secrets set --app my-app --stage DIRECT_DATABASE_URL="<direct URL for fly-user from the cluster's Connect tab>"
 fly redis create --name my-app-queue --org my-app-production --region iad --no-replicas --disable-eviction
 fly secrets set --app my-app --stage REDIS_URL="<the URL it printed>" SHOPIFY_API_SECRET="<from the Partner Dashboard>"
 fly ips allocate-egress --app my-app --region iad
+fly certs add app.example.com --app my-app
 fly certs setup app.example.com --app my-app            # add the _acme-challenge CNAME it prints before the DNS change
 ```
 
-`--volume-size` is above the size of the exported records, because Fly.io's import guide says a load bigger than the starting volume fails.
+Without `--username` and with no terminal to ask in, `fly mpg attach` uses the cluster's default user, which owns the tables, so pass it whenever you attach a cluster. `--volume-size` has to hold the export's schema and the app's own tables with their indexes, because Fly.io's import guide says a load bigger than the starting volume fails. The Developer plan has no PgBouncer and no point-in-time recovery, so staging needs Basic too if it tests the pooled URL.
 
 ## Cutover
 
 The order in [cutover.md](../cutover.md) and the guide's [cutover section](https://docs.gadget.dev/guides/moving-to-another-platform/fly-io#cut-over-to-the-new-platform) holds. On Fly.io:
 
-- **The `cron` group starts with the deploy that adds it.** Leave `cron` out of `[processes]` until the "Move scheduled work" step, then deploy and check `fly scale show` lists exactly 1 `cron` Machine.
+- **The `cron` group starts with the deploy that adds it.** Leave `cron` out of `[processes]` until the guide's **Move tokens** step, then deploy and check `fly scale show` lists exactly 1 `cron` Machine.
 - **Drain time is at most 300 seconds.** A job running when the deploy starts gets `SIGTERM` and up to 5 minutes. Web Machines should stop in well under a second; a deploy that pauses about 5 minutes on each web Machine means the Redis connection is still open, or the `web` command starts through npm and the signal never reached Node.
-- **The egress addresses go on the allowlist as addresses.** Add both addresses of each pair from `fly ips list --app my-app` next to Gadget's ASN, before **Allow your new host to call Shopify**. They belong to your app alone, so they need no ASN or country, and after you delete the Gadget app you only remove `396982` ([IP allowlists](https://docs.gadget.dev/guides/moving-to-another-platform/fly-io#ip-allowlists)).
+- **The egress addresses go on the allowlist as addresses, in the Prepare step.** Add both addresses of each pair from `fly ips list --app my-app` next to Gadget's ASN. A new pair takes 5 to 10 minutes to reach Machines that are already running, and a change to the allowlist up to 30. They belong to your app alone, so they need no ASN or country, and after you delete the Gadget app you only remove `396982` ([IP allowlists](https://docs.gadget.dev/guides/moving-to-another-platform/fly-io#ip-allowlists)).
 - **Load records through `fly mpg proxy`**, from a **PostgreSQL dump (.sql)** exported to a ZIP or S3, because Data export can't reach the private cluster. The proxy reaches Postgres directly, not PgBouncer, as the [load script](https://docs.gadget.dev/guides/moving-to-another-platform/fly-io#load-your-records) needs.
 - **Run `shopify app deploy` yourself** once `fly certs check` shows the certificate issued and both web Machines pass `/healthz`.
 - **Rollback:** `fly releases --image` lists each release's image, and `fly deploy --image <image>` deploys one. Its `release_command` runs from that older image: with Prisma 6.19.3, `prisma migrate deploy` with fewer migrations than the database has prints `No pending migrations to apply` and exits 0, so it doesn't block the rollback, and it doesn't undo anything either.

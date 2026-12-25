@@ -128,6 +128,16 @@ describe("a service with dockerfilePath", () => {
   });
 });
 
+describe("render/workflows-start", () => {
+  it("gives the start limits, and points at the queued worker in the reference", () => {
+    const found = preflight(fixture("render-bad"), ["render"]).findings.find((f) => f.id === "render/workflows-start")!;
+    assert.match(found.message, /50 a minute on Hobby and 150 a second on Pro or higher/);
+    const heading = /"([^"]+)" in (references\/platforms\/render\.md)/.exec(found.fix)!;
+    const reference = readFileSync(fileURLToPath(new URL(`../../skills/gadget/gadget-migration/${heading[2]}`, import.meta.url)), "utf8");
+    assert.ok(reference.includes(`### ${heading[1]}\n`), heading[1]);
+  });
+});
+
 describe("a render.yaml the script can't read", () => {
   it("asks for a check by hand instead of passing", () => {
     const dir = copyOf("render-good");

@@ -51,13 +51,13 @@ before(async () => {
     create table shopify_order (id bigint primary key, shop_id bigint not null, total_price numeric(12, 2) not null);
     alter table shopify_order enable row level security;
     alter table shopify_order force row level security;
-    create policy shopify_order_shop_isolation on shopify_order using (shop_id = current_setting('app.shop_id')::bigint);
+    create policy shopify_order_shop_isolation on shopify_order using (shop_id = nullif(current_setting('app.shop_id', true), '')::bigint);
   `);
   await admin.query(`
     create table customer_note (id bigserial primary key, shop_id bigint not null, customer_id bigint not null, body text not null);
     alter table customer_note enable row level security;
     alter table customer_note force row level security;
-    create policy customer_note_shop_isolation on customer_note using (shop_id = current_setting('app.shop_id')::bigint);
+    create policy customer_note_shop_isolation on customer_note using (shop_id = nullif(current_setting('app.shop_id', true), '')::bigint);
     insert into customer_note (shop_id, customer_id, body) values (1, 10, 'ten'), (1, 11, 'eleven'), (2, 10, 'other shop');
   `);
   await admin.query(sql("shop-tenancy.md", "db/migrations/customer_isolation.sql"));
@@ -120,17 +120,37 @@ describe("shop-tenancy.md", { skip }, () => {
     assert.equal((await admin.query("select event from audit_log where id = $1", [otherStoresRow])).rows[0].event, "c");
   });
 
-  it("fails a query on a connection that never set the store", async () => {
+  // what a forgotten withShop does: 0 rows and no error for a read, an update, or a delete, and an error for an insert
+  const withoutStore = async (client: { query: pg.Client["query"] }) => {
+    for (const query of ["select * from audit_log", "update audit_log set event = 'changed'", "delete from audit_log"]) {
+      assert.equal((await client.query(query)).rowCount, 0, query);
+    }
+    await assert.rejects(client.query("insert into audit_log (shop_id, event) values (1, 'x')"), /new row violates row-level security policy for table "audit_log"/);
+  };
+
+  it("matches 0 rows on a connection that never set the store, and refuses an insert", async () => {
     const fresh = new pg.Client({ connectionString: appUrl });
     await fresh.connect();
-    await assert.rejects(fresh.query("select * from audit_log"), /unrecognized configuration parameter "app.shop_id"/);
-    await fresh.end();
+    try {
+      await withoutStore(fresh);
+    } finally {
+      await fresh.end();
+    }
   });
 
-  it("fails a query on a pooled connection after an earlier transaction set the store", async () => {
+  it("matches 0 rows on a pooled connection after an earlier transaction set the store, and refuses an insert", async () => {
     const { withShop } = await pgWithShop();
-    await withShop(app, 1n, (client: pg.PoolClient) => client.query("select 1"));
-    await assert.rejects(app.query("select * from audit_log"), /invalid input syntax for type bigint: ""/);
+    const client = await app.connect();
+    try {
+      await client.query("begin");
+      await client.query("select set_config('app.shop_id', '1', true)");
+      await client.query("commit");
+      assert.equal((await client.query("select current_setting('app.shop_id', true) as store")).rows[0].store, "");
+      await withoutStore(client);
+    } finally {
+      client.release();
+    }
+    assert.equal((await withShop(app, 1n, (c: pg.PoolClient) => c.query("select 1 from audit_log"))).rowCount, 2);
   });
 
   it("leaks the store into the next request when set_config's third argument is false", async () => {
@@ -158,14 +178,14 @@ describe("shop-tenancy.md", { skip }, () => {
       insert into owned_by_app values (1), (2);
       alter table owned_by_app owner to app_user;
       alter table owned_by_app enable row level security;
-      create policy owned_by_app_shop_isolation on owned_by_app using (shop_id = current_setting('app.shop_id')::bigint);
+      create policy owned_by_app_shop_isolation on owned_by_app using (shop_id = nullif(current_setting('app.shop_id', true), '')::bigint);
     `);
     const owner = new pg.Client({ connectionString: appUrl });
     await owner.connect();
     try {
       assert.equal((await owner.query("select count(*)::int as count from owned_by_app")).rows[0].count, 2); // both stores
       await admin.query("alter table owned_by_app force row level security");
-      await assert.rejects(owner.query("select count(*) from owned_by_app"), /unrecognized configuration parameter "app.shop_id"/);
+      assert.equal((await owner.query("select count(*)::int as count from owned_by_app")).rows[0].count, 0);
     } finally {
       await owner.end();
     }
@@ -192,7 +212,7 @@ describe("shop-tenancy.md", { skip }, () => {
       const { withShop } = await prismaWithShop();
       const logs = await withShop(prisma, 2n, (tx: any) => tx.auditLog.findMany());
       assert.deepEqual(events(logs), ["c"]);
-      await assert.rejects(prisma.auditLog.findMany(), /unrecognized configuration parameter|invalid input syntax/);
+      assert.deepEqual(await prisma.auditLog.findMany(), []);
     } finally {
       await prisma.$disconnect();
     }
@@ -208,10 +228,7 @@ describe("shop-tenancy.md", { skip }, () => {
       const db = drizzle(pool);
       const result = await withShop(db, 2n, (tx: any) => tx.execute(query`select event from audit_log`));
       assert.deepEqual(events(result.rows), ["c"]);
-      // Drizzle wraps the Postgres error, so look at the cause too
-      await assert.rejects(db.execute(query`select event from audit_log`), (error: any) =>
-        /unrecognized configuration parameter|invalid input syntax/.test(`${error.message} ${error.cause?.message}`)
-      );
+      assert.deepEqual((await db.execute(query`select event from audit_log`)).rows, []);
     } finally {
       await pool.end();
     }
@@ -226,10 +243,10 @@ describe("shop-tenancy.md", { skip }, () => {
       assert.deepEqual((await storefront.query("select body from customer_note")).rows, [{ body: "ten" }]);
       await storefront.query("commit");
 
-      // with the store set but no customer, the query fails instead of returning the whole store
+      // with the store set but no customer, the query returns nothing instead of the whole store
       await storefront.query("begin");
       await storefront.query("select set_config('app.shop_id', '1', true)");
-      await assert.rejects(storefront.query("select body from customer_note"), /app\.customer_id|invalid input syntax/);
+      assert.deepEqual((await storefront.query("select body from customer_note")).rows, []);
       await storefront.query("rollback");
     } finally {
       await storefront.end();
@@ -456,8 +473,8 @@ describe("through PgBouncer in transaction mode", { skip: skipWithoutPgBouncer }
       const [one, two] = await Promise.all([withShop(first, 1n, read), withShop(second, 2n, read)]);
       assert.deepEqual([events(one), events(two)], [["a", "b"], ["c"]]);
       // afterwards the shared server connection has no store, for either client
-      await assert.rejects(first.query("select * from audit_log"), /invalid input syntax for type bigint: ""/);
-      await assert.rejects(second.query("select * from audit_log"), /invalid input syntax for type bigint: ""/);
+      assert.deepEqual((await first.query("select * from audit_log")).rows, []);
+      assert.deepEqual((await second.query("select * from audit_log")).rows, []);
     } finally {
       await first.end();
       await second.end();
@@ -488,7 +505,7 @@ describe("through PgBouncer in transaction mode", { skip: skipWithoutPgBouncer }
     try {
       const { withShop } = await prismaWithShop();
       assert.deepEqual(events(await withShop(prisma, 1n, (tx: any) => tx.auditLog.findMany({ orderBy: { id: "asc" } }))), ["a", "b"]);
-      await assert.rejects(prisma.auditLog.findMany(), /unrecognized configuration parameter|invalid input syntax/);
+      assert.deepEqual(await prisma.auditLog.findMany(), []);
     } finally {
       await prisma.$disconnect();
     }

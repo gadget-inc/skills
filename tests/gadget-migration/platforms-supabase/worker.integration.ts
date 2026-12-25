@@ -47,6 +47,7 @@ export async function notifyExternalSystem(orderId: string) {
   if (orderId.startsWith("fail")) throw new Error("refused " + orderId);
 }
 `,
+    "app/services/reconcile.server.ts": "export async function reconcileShops() {}\n",
   });
   ({ startWorker } = await import(pathToFileURL(join(dir, "app/queue/pgmq-worker.server.ts")).href));
 });

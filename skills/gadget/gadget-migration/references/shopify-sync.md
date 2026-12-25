@@ -67,7 +67,29 @@ for await (const line of lines) {
   const node = JSON.parse(line);
   const id = BigInt(node.id.split("/").pop());
   if (node.__parentId) await upsertLineItem(shopId, BigInt(node.__parentId.split("/").pop()), id, node);
-  else await upsertOrder(shopId, id, node);
+  else await upsertOrder(shopId, id, orderFromGraphql(node));
+}
+```
+
+`orderFromGraphql` turns the GraphQL node into the shape the webhook sends, so the backfill, the reconciliation, and the webhook job all write the same values. Without it, an order the webhook stored as `paid` looks changed when the reconciliation reads `PAID`, and the nightly run writes it again:
+
+```typescript
+// in app/shopify/orderFromGraphql.server.ts
+type OrderNode = {
+  id: string;
+  updatedAt: string;
+  displayFinancialStatus: string | null;
+  totalPriceSet: { shopMoney: { amount: string } };
+};
+
+// Add a line for each field you kept, and select it in both queries
+export function orderFromGraphql(node: OrderNode) {
+  return {
+    id: node.id.split("/").pop()!, // gid://shopify/Order/5123456789
+    updated_at: node.updatedAt,
+    total_price: node.totalPriceSet.shopMoney.amount,
+    financial_status: node.displayFinancialStatus?.toLowerCase() ?? null, // PARTIALLY_PAID is partially_paid in a webhook
+  };
 }
 ```
 
@@ -77,8 +99,7 @@ Limits to plan around:
 - **Shape:** up to 5 connections in one query, nested at most 2 levels.
 - **IP allowlist:** from 12 November 2026 Shopify blocks bulk operations from public apps that have no IP allowlist. See [cutover.md](cutover.md).
 - **Orders older than 60 days** need the `read_all_orders` scope. Without it the backfill silently returns only recent orders.
-- **GraphQL ids:** bulk results use global ids such as `gid://shopify/Order/5123456789`. The number at the end is the id Gadget stored, so keep that.
-- **Field names:** GraphQL fields differ from Gadget's REST-shaped fields, such as `displayFinancialStatus` for `financialStatus` and `totalPriceSet` for `totalPrice`. Map each one you kept.
+- **Values, not only names:** a GraphQL node differs from the webhook payload Gadget stored in ids (`gid://shopify/Order/5123456789` and `5123456789`), enums (`PAID` and `paid`), and money (`totalPriceSet.shopMoney.amount` and `total_price`). Convert every model's nodes the way `orderFromGraphql` does, and compare one record with its webhook payload before the first run.
 
 ## Reconcile on a schedule
 
@@ -101,7 +122,7 @@ do {
   const { data } = await response.json();
   // the same handler the webhook job calls, built as in "Do work only when a field you care about changed" in shopify-webhooks.md:
   // a missed webhook still sends its email, and an order the webhooks already wrote does nothing
-  for (const order of data.orders.nodes) await handleOrderUpdated(shopId, order, { source: "reconciliation" });
+  for (const node of data.orders.nodes) await handleOrderUpdated(shopId, orderFromGraphql(node), { source: "reconciliation" });
   after = data.orders.pageInfo.hasNextPage ? data.orders.pageInfo.endCursor : null;
 } while (after);
 ```
@@ -118,7 +139,7 @@ Some Shopify models have no webhook topic, such as `shopifyFile`. Gadget kept th
 
 ## Delete records Shopify deleted before the switch
 
-A reconciliation asks for records updated since its last run, and a deleted record is never in that answer. A record deleted after the move-day backfill and before the switch sends its delete webhook to Gadget only, so the new database keeps it ([Keep Shopify data in sync](https://docs.gadget.dev/guides/moving-to-another-platform#keep-shopify-data-in-sync)). Close that gap once, in the catch-up step of the cutover ([cutover.md](cutover.md), step 9 of [Cut over to the new platform](https://docs.gadget.dev/guides/moving-to-another-platform#cut-over-to-the-new-platform)): for each store and each Shopify model your app deletes records from, list the ids Shopify returns now and delete the rows missing from the list.
+A reconciliation asks for records updated since its last run, and a deleted record is never in that answer. A record deleted after the move-day backfill and before the switch sends its delete webhook to Gadget only, so the new database keeps it ([Keep Shopify data in sync](https://docs.gadget.dev/guides/moving-to-another-platform#keep-shopify-data-in-sync)). Close that gap once, in the **Catch up** step of the cutover (step 9 of [cutover.md](cutover.md#the-order)): for each store and each Shopify model your app deletes records from, list the ids Shopify returns now and delete the rows missing from the list.
 
 An id missing from the list proves a deletion only for a row the list would have returned. A row whose `shopify_updated_at` is later than the moment the list started may be a record created while it ran, so it stays. Another store's rows were never in this store's list, so the delete filters on `shop_id`. An order older than 60 days is missing from every list made without the `read_all_orders` scope, so the caller passes `createdSince` and older rows stay. A partial list fails the same test: a failed or cancelled bulk operation's file holds only some records, and deleting from it removes the rest.
 
@@ -242,6 +263,7 @@ export async function pacedGraphql(admin: { graphql: Function }, query: string, 
 - **Paging a large backfill instead of using a bulk operation.** It stops at 25,000 objects and uses the store's whole rate limit.
 - **No `read_all_orders`.** The backfill looks complete and holds 60 days of orders.
 - **A reconciliation with the strict `<` check.** It never repairs a change made in the same second as the previous one.
+- **Writing GraphQL values next to webhook values.** `PAID` and `paid` in one column make every order look changed. Convert first.
 - **A reconciliation that only writes rows.** The record is repaired and the email or job its webhook would have caused never happens.
 - **Running side effects from the move-day backfill.** Gadget already ran them once for every record.
 - **Stopping on one store's error.** Frozen (`402`), locked (`423`), and revoked (`401`) stores fail every time. Record them and move on.

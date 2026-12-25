@@ -18,7 +18,7 @@ Gadget requests expiring offline tokens for apps on Shopify API version 2026-04 
 - The refresh token you presented is not retired at once. It stays usable until the app uses the newer one, or a token exchange happens, or 30 days pass since its first use, or it reaches its 90-day expiry. So a refresh whose response was lost can be repeated with the same token.
 - A token exchange, which is how an embedded app gets a token when a merchant opens it, retires every other refresh token for the store at once.
 - A replaced access token keeps working until its own hour ends.
-- A refresh token that can't be used gets `401` with `{"error": "invalid_request"}` and the description `This request requires an active refresh_token`. That is final: the app can't call Shopify for that store until the merchant opens it again.
+- A refresh token that can't be used gets `401` with the description `This request requires an active refresh_token`. [Shopify's docs](https://shopify.dev/docs/apps/build/authentication-authorization/implement-token-exchange#refresh-an-expiring-offline-token) give the error code as `invalid_grant`, and Shopify's own library looks for `invalid_request`, so don't branch on the code. That is final: the app can't call Shopify for that store until the merchant opens it again, or until it gets an [application-only token](#skip-the-handoff-with-application-only-access-tokens).
 
 Shopify blocks public apps that still use non-expiring tokens from new installs, and removes them from the App Store, from 1 January 2027. Existing installs keep working.
 
@@ -55,6 +55,7 @@ These two functions do the refresh and the exchange with one request each:
 ```typescript
 // in app/shopify/tokens.server.ts
 export class ReauthorizationRequired extends Error {}
+export class InvalidClient extends Error {}
 
 async function requestTokens(shop: string, grant: Record<string, string>) {
   const response = await fetch(`https://${shop}/admin/oauth/access_token`, {
@@ -66,10 +67,14 @@ async function requestTokens(shop: string, grant: Record<string, string>) {
       ...grant,
     }),
   });
-  // final: only the merchant opening the app, or an application-only token, gets the store back
-  if (response.status === 401) throw new ReauthorizationRequired(shop);
-  // 429 and 5xx are safe to retry with the same token. 400 and 403 fail the same way every time
-  if (!response.ok) throw new Error(`token request for ${shop} failed with ${response.status}`);
+  if (!response.ok) {
+    // the app's id or secret is wrong, which says nothing about this store's token
+    if ((await response.text()).includes("invalid_client")) throw new InvalidClient("Shopify rejected SHOPIFY_API_KEY or SHOPIFY_API_SECRET");
+    // final: only the merchant opening the app, or an application-only token, gets the store back
+    if (response.status === 401) throw new ReauthorizationRequired(shop);
+    // 429 and 5xx are safe to retry with the same token. 400 and 403 fail the same way every time
+    throw new Error(`token request for ${shop} failed with ${response.status}`);
+  }
   const body = (await response.json()) as { access_token: string; scope: string; expires_in: number; refresh_token: string; refresh_token_expires_in: number };
   if (!body.refresh_token || !body.expires_in) throw new Error(`token response for ${shop} has no refresh token`);
   return {
@@ -98,13 +103,15 @@ export function exchangeNonExpiringToken(shop: string, nonExpiringToken: string)
 }
 ```
 
+`invalid_client` is OAuth's error for wrong app credentials, and it can come with a `400` or a `401`. Gadget checks for it before it treats a `401` as a dead token, and so should you, or one wrong secret marks every store as needing its merchant. Shopify's docs don't say what a wrong secret returns, and this check wasn't run against Shopify.
+
 This script does steps 3 to 6 for an app on Shopify's React Router template, which stores sessions with Prisma. It needs a Gadget API key with **Access control** turned off, created in the production environment, the app's generated client package, and the Shopify app's client id and secret:
 
 ```typescript
 // in scripts/move-shopify-tokens.ts
 import { Client } from "@gadget-client/my-app";
 import { PrismaClient } from "@prisma/client";
-import { exchangeNonExpiringToken, ReauthorizationRequired } from "../app/shopify/tokens.server";
+import { exchangeNonExpiringToken, InvalidClient, ReauthorizationRequired } from "../app/shopify/tokens.server";
 
 const gadget = new Client({ environment: "Production", authenticationMode: { apiKey: process.env.GADGET_EXPORT_API_KEY! } });
 const prisma = new PrismaClient();
@@ -136,6 +143,7 @@ do {
       try {
         tokens = await exchangeNonExpiringToken(domain, shop.accessToken);
       } catch (error) {
+        if (error instanceof InvalidClient) throw error; // every store would fail the same way: fix the secret and run it again
         // one store's refusal must not end the run, or every later run stops at the same store.
         // These errors name only the store and the status, so they are safe to print
         (error instanceof ReauthorizationRequired ? needMerchant : tryAgain).push(domain);
@@ -241,7 +249,7 @@ Shopify's React Router template refreshes expiring offline tokens when `future.e
 
 - `unauthenticated.admin(shop)`, `authenticate.webhook`, and `authenticate.public.appProxy` refresh the stored token when it has less than 5 minutes left, and save both new tokens.
 - `authenticate.admin` doesn't refresh. When a merchant opens the app and the stored token has less than 5 minutes left, it runs a token exchange, which retires every other refresh token for the store.
-- When a refresh fails for any reason, including the final `401`, the library throws a `Response` with status 500. For `authenticate.webhook`, that means every webhook for a store with a dead refresh token is answered with 500, although its HMAC is valid. Shopify retries each one 8 times and then drops it.
+- When a refresh fails, the library throws a `Response` with status 500. The one exception is `authenticate.webhook` from version 4.0.3 on: for a `401` with `invalid_request`, it returns with `session` and `admin` undefined, so a route that then answers 200 without queuing the work loses the webhook. [shopify-webhooks.md](shopify-webhooks.md#respond-within-5-seconds) covers both cases.
 - The library takes no lock. Two requests in the same 5 minutes both refresh.
 - A stored token with no expiry is used as it is. The library never exchanges it for an expiring one.
 
@@ -261,6 +269,7 @@ Apps on another framework call `refreshOfflineToken` from the block above. Three
 - **Deploying the Gadget app from the editor after the switch.** On framework 1.7 and later, an editor deploy runs `shopify app deploy` with Gadget's TOML, which points webhooks and app URLs back at Gadget.
 - **Calling the Admin API from a host that isn't on the app's IP allowlist.** Every call fails with `403`.
 - **Letting one refused store end the token script.** Every rerun then stops at the same store. Record it and go on.
+- **Treating every `401` as a dead store.** With `invalid_client` in the body, your own client ID or secret is wrong. Fix it before you mark any store.
 - **Treating a refresh `401` as transient.** Retrying a retired refresh token never works. Mark the store and wait for the merchant, or use an application-only token.
 
 ## Related references

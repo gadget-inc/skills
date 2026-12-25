@@ -3,7 +3,8 @@
 // call's object, and the variable strings anywhere in the file.
 import { DOCS, type CheckModule, type Finding, type Repo } from "./types.ts";
 import { lineAt, lineOf, parseJsonc, parseToml } from "./read-config.ts";
-import { dockerfilePath, expandScripts, startOverrideFindings } from "./common.ts";
+import { dockerfilePath, expandScripts, prismaSchema, startOverrideFindings } from "./common.ts";
+import { calls } from "./source-scan.ts";
 
 const GUIDE = `${DOCS}/railway`;
 const IAC = ".railway/railway.ts";
@@ -191,7 +192,7 @@ function iacFindings(repo: Repo, text: string): Finding[] {
         severity: "manual",
         line: call.line,
         message: `Cron service ${call.name} runs on its schedule ("${cron.value}") as soon as railway config apply deploys it, while Gadget's scheduled action still runs.`,
-        fix: "Add the cron service to the file and apply it in the cutover's Move scheduled work step, in the same hour you turn off Gadget's scheduler trigger.",
+        fix: "Add the cron service to the file and apply it in the cutover's Move tokens step, in the same hour you turn off Gadget's scheduler trigger.",
         docs: `${GUIDE}#cut-over-to-the-new-platform`,
       });
       continue;
@@ -274,8 +275,7 @@ function iacFindings(repo: Repo, text: string): Finding[] {
       docs: `${GUIDE}#rewrite-permissions-and-shop-tenancy`,
     });
   }
-  const schemaPath = repo.find(/(^|\/)schema\.prisma$/)[0];
-  const directVar = schemaPath ? repo.read(schemaPath)?.match(/directUrl\s*=\s*env\(\s*"([^"]+)"\s*\)/)?.[1] : undefined;
+  const directVar = prismaSchema(repo)?.text.match(/directUrl\s*=\s*env\(\s*"([^"]+)"\s*\)/)?.[1];
   const direct = directVar ? text.match(templateUrl(directVar)) : null;
   if (direct) {
     push({
@@ -344,12 +344,18 @@ function iacFindings(repo: Repo, text: string): Finding[] {
 function queueFindings(repo: Repo, iac: string | null): Finding[] {
   const findings: Finding[] = [];
   const deps = repo.dependencies();
-  // the redis() helper deploys railwayapp/redis:8.2, which writes an append-only file already
-  if (deps.bullmq && !(iac && /\bredis\(\s*["'`]/.test(iac))) {
+  if (deps.bullmq) {
+    // the redis() call in the project file, if it has one
+    const helper = iac ? calls(iac, "(?<![\\w$.])redis")[0] : undefined;
     findings.push({
       id: "railway/redis-persistence",
       severity: "manual",
-      message: "Railway's Redis template, which the dashboard adds, saves a snapshot at most once a minute, and its default draining time is 0 seconds, so a redeploy or a host move loses up to the last minute of queued jobs.",
+      ...(helper ? { file: IAC, line: lineAt(iac!, helper.index) } : {}),
+      message: `${
+        helper
+          ? "Railway doesn't document whether the Redis that redis() creates writes an append-only file. The Redis the dashboard's template adds doesn't. Without one, Redis"
+          : "The Redis that Railway's dashboard template adds writes no append-only file, so it"
+      } keeps only the snapshot it saves at most once a minute. The default draining time is 0 seconds, so a redeploy or a host move then loses up to the last minute of queued jobs.`,
       fix: 'Run railway connect redis, then CONFIG GET appendonly. If it prints "no", run CONFIG SET appendonly yes, wait for INFO persistence to show aof_rewrite_in_progress:0 and aof_last_bgrewrite_status:ok, and only then add --appendonly yes to the start command.',
       docs: `${GUIDE}#keep-queued-jobs-through-a-redis-restart`,
     });

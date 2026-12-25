@@ -11,8 +11,11 @@ Background actions are actions Gadget ran later, outside the request that queued
 | `retries` | 6 retries by default, 1 s apart and doubling, no jitter | `attempts: 7, backoff: { type: "exponential", delay: 1000 }` | Queue retry config: `maxAttempts`, `minBackoff`, `maxDoublings` | `retries` on the function, 0 to 20, with Inngest's own backoff | `retry: { maxAttempts: 7, factor: 2, minTimeoutInMs: 1000, randomize: false }` |
 | `queue: { name, maxConcurrency }` | At most `maxConcurrency` jobs from that queue name at once: 1 by default, 100 at most | No per-key limit in the free version (see below) | `maxConcurrentDispatches`, per queue only | `concurrency: { limit, key }`, with `scope: "env"` and one key for every function on the same queue name | `concurrency: { perKey }` plus `concurrencyKey`, or one shared `queue({ concurrencyLimit })` for tasks on the same queue name |
 | `priority` | `high` before `default` before `low` | `priority: 1`, `2`, `3` on every job (see below) | None: use a separate queue | `priority: { run }`, an expression in seconds from -600 to 600 | `priority` when triggering, in seconds |
+| `shopifyShop` | Held the job back while that store was close to Shopify's rate limit | `withShopSlot` (below), and [paced calls](shopify-sync.md#pace-calls-to-each-store) in the job | Paced calls in the job | `concurrency: { limit, key }` on the store's id, and paced calls | `concurrencyKey` with the store's id, and paced calls |
 | `startAt` | Runs at a future time | `delay` in ms | `scheduleTime` | `step.sleepUntil` | `delay` |
 | `id` with `onDuplicateID` | Throws `GGT_DUPLICATE_BACKGROUND_ACTION_ID` for a second job with the same id, or returns the first job with `onDuplicateID: "ignore"`, until 1 day after the first succeeds or 7 days after it fails or is cancelled | `deduplication: { id, ttl }` | Task name, reserved for up to 24 hours after the task finishes | Event `id`, for 24 hours | `idempotencyKey` with `scope: "global"` and `idempotencyKeyTTL: "1d"` (default 30 days) |
+
+`api.enqueue(shopify.graphql, { query, variables })` queued one Shopify request with no action behind it. Give it a small job that takes the store's id, the query, and the variables.
 
 Three defaults to carry over on purpose:
 
@@ -82,7 +85,7 @@ await notifyExternalSystem.trigger({ orderId, shopId }, { concurrencyKey: shopId
 
 The Inngest function was run against the Inngest dev server: with 6 events for one store and 2 for another, each store never had more than 2 steps running, a failed step was retried, and the step before it did not run again. Inngest's limit counts steps that are running, so a function that is sleeping or waiting between steps doesn't hold a slot. The Trigger.dev task follows its documentation and wasn't run.
 
-Gadget counted the limit across every action that used the queue name. An Inngest `key` or a Trigger.dev `perKey` counts one function or task, so two of them with a limit of 2 ran 4 jobs for one store at once. The inventory marks each `api.enqueue` call that passes `queue` but doesn't print the name, so read those calls. When two of them pass the same `queue.name`, give every Inngest function that replaces them `concurrency: { scope: "env", key: '"external-" + event.data.shopId', limit: 2 }`, or list one `queue({ name: "external", concurrencyLimit: 2 })` as `queue` on every Trigger.dev task and pass the store's id as `concurrencyKey` on each trigger. Gadget's [Inngest](https://docs.gadget.dev/guides/moving-to-another-platform/inngest#share-a-limit-between-functions) and [Trigger.dev](https://docs.gadget.dev/guides/moving-to-another-platform/trigger-dev#share-a-limit-between-tasks) guides ran both forms: each held one store to 2 jobs across two functions or tasks. A named Trigger.dev `concurrencyLimit()` shared by two tasks did not.
+Gadget counted the limit across every action that used the queue name. An Inngest `key` or a Trigger.dev `perKey` counts one function or task, so two of them with a limit of 2 ran 4 jobs for one store at once. The inventory prints the queue name each `api.enqueue` call passes. When two calls pass the same `queue.name`, give every Inngest function that replaces them `concurrency: { scope: "env", key: '"external-" + event.data.shopId', limit: 2 }`, or list one `queue({ name: "external", concurrencyLimit: 2 })` as `queue` on every Trigger.dev task and pass the store's id as `concurrencyKey` on each trigger. Gadget's [Inngest](https://docs.gadget.dev/guides/moving-to-another-platform/inngest#share-a-limit-between-functions) and [Trigger.dev](https://docs.gadget.dev/guides/moving-to-another-platform/trigger-dev#share-a-limit-between-tasks) guides ran both forms: each held one store to 2 jobs across two functions or tasks. A named Trigger.dev `concurrencyLimit()` shared by two tasks did not.
 
 BullMQ has per-group limits only in BullMQ Pro. With open-source BullMQ, gate each job on a Postgres advisory lock per store and slot, and put the job back in the queue when every slot is taken:
 
@@ -94,8 +97,13 @@ export class ShopBusyError extends Error {}
 
 // Runs fn while holding one of `slots` locks for this queue and store. A session-level lock is
 // released when the connection closes, so a crashed worker can't hold a slot forever.
-export async function withShopSlot<T>(pool: Pool, queue: string, shopId: string, slots: number, fn: () => Promise<T>): Promise<T> {
-  const client = await pool.connect();
+// lockPool is for these locks only: never pass the pool that fn's own queries use.
+export async function withShopSlot<T>(lockPool: Pool, queue: string, shopId: string, slots: number, fn: () => Promise<T>): Promise<T> {
+  const client = await lockPool.connect();
+  // the connection sits idle while fn runs, and without a listener pg crashes the process if it drops
+  let lost: Error | undefined;
+  const onError = (error: Error) => void (lost = error);
+  client.on("error", onError);
   try {
     for (let slot = 0; slot < slots; slot++) {
       const key = `${queue}:${shopId}:${slot}`;
@@ -104,12 +112,14 @@ export async function withShopSlot<T>(pool: Pool, queue: string, shopId: string,
       try {
         return await fn();
       } finally {
-        await client.query("select pg_advisory_unlock(hashtextextended($1, 0))", [key]);
+        // a lost connection already released its lock
+        if (!lost) await client.query("select pg_advisory_unlock(hashtextextended($1, 0))", [key]);
       }
     }
     throw new ShopBusyError(`${queue} is at its limit of ${slots} for shop ${shopId}`);
   } finally {
-    client.release();
+    client.off("error", onError);
+    client.release(lost); // the pool drops a lost connection instead of reusing it
   }
 }
 ```
@@ -117,19 +127,43 @@ export async function withShopSlot<T>(pool: Pool, queue: string, shopId: string,
 ```typescript
 // in app/workers/external.server.ts
 import { DelayedError, Worker } from "bullmq";
+import pg from "pg";
+import { notify } from "../jobs/notify.server";
+import { ShopBusyError, withShopSlot } from "../jobs/shopSlots.server";
+import { workerConnection } from "../queues.server";
 
-new Worker("external", async (job, token) => {
+const concurrency = 20;
+const lockPool = new pg.Pool({ connectionString: process.env.DIRECT_DATABASE_URL, max: concurrency, connectionTimeoutMillis: 5000 });
+lockPool.on("error", (error) => console.error("a lock connection dropped", error));
+
+const connection = workerConnection();
+const worker = new Worker("external", async (job, token) => {
   try {
-    await withShopSlot(pool, "external", job.data.shopId, 2, () => notify(job.data.orderId));
+    await withShopSlot(lockPool, "external", job.data.shopId, 2, () => notify(job.data.orderId));
   } catch (error) {
     if (!(error instanceof ShopBusyError)) throw error;
     await job.moveToDelayed(Date.now() + 1000, token); // try again in a second without using an attempt
     throw new DelayedError();
   }
-}, { connection, concurrency: 20 });
+}, { connection, concurrency });
+
+let closing = false;
+async function shutdown() {
+  if (closing) return;
+  closing = true;
+  await worker.close(); // takes no new jobs and waits for the running ones
+  await lockPool.end();
+  await connection.quit();
+  process.exit(0);
+}
+// hosts send SIGTERM on a deploy; Fly.io's default and Ctrl+C are SIGINT
+process.on("SIGTERM", () => void shutdown());
+process.on("SIGINT", () => void shutdown());
 ```
 
-Each running job holds one pool connection while it works, so size the pool for the worker's `concurrency`.
+`workerConnection` is in [platforms/common.md](platforms/common.md#run-a-bullmq-worker-that-drains-on-deploy). Start the worker with `node build/worker.js`, not `npm run worker`, so the stop signal reaches it.
+
+Give the locks their own pool, as large as the worker's `concurrency`, because each running job holds one of its connections until it finishes. With one pool for both, 5 jobs on 5 connections finished 0 jobs: every connection held a lock, and every job waited for another connection to run its query.
 
 `withShopSlot` uses session-level locks, so give it a pool on a direct database connection or a pooler in session mode. Behind a pooler in transaction mode, such as Supabase's port 6543 or Neon's `-pooler` host, the lock and the unlock can run on different server connections. The unlock then does nothing, the slot stays taken after the job finishes, and later jobs for that store are turned away while nothing is running. This was reproduced through PgBouncer 1.23 in transaction mode. RDS Proxy is different: it pins the client to one server connection when it sees a session-level advisory lock, so the lock works there.
 
@@ -188,7 +222,7 @@ export async function pruneAuditLogs(pool: Pool) {
 
 The transaction-level lock releases when the transaction ends, so a pooled connection never keeps it, and it works through a pooler in transaction mode. For work too long for one transaction, use `pg_try_advisory_lock` on a dedicated direct connection and unlock in `finally`.
 
-This job deletes rows for every store. If the tables have a shop policy, it needs the cross-store role described in [shop-tenancy.md](shop-tenancy.md).
+This job deletes rows for every store. If the tables have a shop policy, it needs the cross-store role described in [shop-tenancy.md](shop-tenancy.md#code-that-works-across-stores). As the app's own role it finds 0 rows, deletes nothing, and reports success.
 
 ## What Gadget's queue did that yours has to
 
@@ -198,11 +232,12 @@ This job deletes rows for every store. If the tables have a shop policy, it need
 
 ## Moving jobs at cutover
 
-Let Gadget finish the background actions already queued, until its **Queues** dashboard is empty. Ones with a future `startAt` wait until that time, so create them again in the new queue and cancel them in Gadget's **Queues** dashboard. Turn off Gadget's scheduler triggers when the new cron jobs start, so each job runs in one place.
+Let Gadget finish the background actions already queued, until its **Queues** dashboard is empty. Ones with a future `startAt` wait until that time, so create them again in the new queue and cancel them in Gadget's **Queues** dashboard. Turn off Gadget's scheduler triggers before the switch and turn on the new cron jobs once tokens have moved, steps 4 and 8 of [cutover.md](cutover.md#the-order), so no job runs in both apps.
 
 ## Common pitfalls
 
 - **No `attempts` in BullMQ.** The first error fails the job for good.
+- **Taking the slot lock from the pool the job uses.** Under load every connection holds a lock, and no job can finish.
 - **One shared concurrency limit.** Every store waits behind the busiest one, and a backfill for one store blocks webhook work for all of them.
 - **Jobs that can't run twice.** Every queue retries. Increments and "send email" steps need an idempotency key.
 - **Assuming the scheduler skips overlaps or retries.** Check the host's rules, and put the lock in the job that does the work. Once the cron job only adds a job to your queue, that is the queued job, whatever the host promises about the cron command.

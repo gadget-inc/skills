@@ -39,6 +39,8 @@ describe("fly-io.md's Dockerfile and crontab", { skip }, () => {
     writeFileSync(join(app, "app/queues.server.ts"), block("common.md", "app/queues.server.ts"));
     writeFileSync(join(app, "app/worker.server.ts"), block("common.md", "app/worker.server.ts"));
     writeFileSync(join(app, "app/services/external.server.ts"), "export async function notifyExternalSystem(orderId: string) {\n  console.log(orderId);\n}\n");
+    writeFileSync(join(app, "app/services/webhooks.server.ts"), "export async function handleWebhook(job: { shop: string; topic: string; payload: unknown }) {\n  console.log(job.topic);\n}\n");
+    writeFileSync(join(app, "app/services/scheduled.server.ts"), "export async function runScheduledJob(name: string) {\n  console.log(name);\n}\n");
     // the guide's enqueue script, shortened
     writeFileSync(
       join(app, "scripts/enqueue-prune-audit-logs.ts"),

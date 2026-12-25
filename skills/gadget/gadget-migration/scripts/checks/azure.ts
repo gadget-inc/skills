@@ -533,7 +533,7 @@ function ownerFindings(repo: Repo, commands: Az[], findings: Finding[]) {
       line: job.first.line,
       message: `The migration job ${job.name} reads ${migrationVar} from the Key Vault secret ${secret}, and ${user.kind === "app" ? "the app" : "the job"} ${user.name} reads ${appVar} from the same secret, so it connects as the admin user that runs migrations and owns the tables. Postgres skips row-level security for a table's owner, and on PostgreSQL 16 and later the admin user very likely has BYPASSRLS too, so the policies on ${tables.join(", ")} (${unforced[0].file}) never apply to it.`,
       error: "a query with no store set returns every store's rows",
-      fix: `Store the admin URL on port 5432 as a second secret, migrate-database-url, for ${job.name} only, and put the URL of an app_user role you create with SQL, on port 6432, in ${secret}. Then check as app_user that a query without app.shop_id set fails, with unrecognized configuration parameter "app.shop_id" on a fresh connection or invalid input syntax for type bigint: "" on a reused pooled one, or run scripts/db-check.sql as it.`,
+      fix: `Store the admin URL on port 5432 as a second secret, migrate-database-url, for ${job.name} only, and put the URL of an app_user role you create with SQL, on port 6432, in ${secret}. Then check as app_user that a query without app.shop_id set returns 0 rows, or run scripts/db-check.sql as it.`,
       docs: `${GUIDE}#rewrite-permissions-and-shop-tenancy`,
     });
   }

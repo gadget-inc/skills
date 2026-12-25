@@ -3,7 +3,8 @@
 // Node 22.18+ or 23.6+, no dependencies. It reads files as text, so it reports what it can see:
 // each finding says what it found, the error it causes, and the fix. "Check by hand" findings
 // are things only a dashboard, CLI, or database query can show.
-import { readdirSync, readFileSync, statSync } from "node:fs";
+// It exits with 1 when it finds an error, 2 when it can't run the checks, and 0 otherwise.
+import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CheckModule, Finding, Repo } from "./checks/types.ts";
@@ -20,6 +21,7 @@ import { inngest } from "./checks/inngest.ts";
 import { triggerDev } from "./checks/trigger-dev.ts";
 import { aws } from "./checks/aws.ts";
 import { azure } from "./checks/azure.ts";
+import { normalizeSource } from "./checks/source-scan.ts";
 
 export const MODULES: CheckModule[] = [common, vercel, render, railway, flyIo, googleCloud, aws, azure, supabase, cloudflare, hookdeck, inngest, triggerDev];
 
@@ -45,7 +47,8 @@ export function openRepo(root: string): Repo {
     if (!cache.has(path)) {
       try {
         const full = join(root, path);
-        cache.set(path, statSync(full).size > 2_000_000 ? null : readFileSync(full, "utf8"));
+        const text = statSync(full).size > 2_000_000 ? null : readFileSync(full, "utf8").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+        cache.set(path, text !== null && SOURCE.test(path) ? normalizeSource(text) : text);
       } catch {
         cache.set(path, null);
       }
@@ -176,20 +179,57 @@ export function report(root: string, platforms: CheckModule[], findings: Finding
   return out.join("\n");
 }
 
-// import.meta.main needs Node 24.2, so compare paths instead
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const args = process.argv.slice(2);
-  const json = args.includes("--json");
-  const platformIndex = args.indexOf("--platform");
-  const only = platformIndex >= 0 ? args[platformIndex + 1]?.split(",").map((s) => s.trim()) : undefined;
-  const dir = args.find((a, i) => !a.startsWith("--") && (platformIndex < 0 || i !== platformIndex + 1)) ?? ".";
-  const root = resolve(dir);
-  const unknown = only?.filter((p) => !MODULES.some((m) => m.platform === p));
-  if (unknown?.length) {
-    console.error(`unknown platform: ${unknown.join(", ")}. Known: ${MODULES.map((m) => m.platform).join(", ")}`);
-    process.exit(2);
+const USAGE = `Usage: node scripts/preflight.ts [app directory] [--platform render,fly-io] [--json]
+
+Checks the app's code and config for the pitfalls in references/platforms/*.md. The directory is the one
+with the app's package.json, and defaults to the current one.
+
+  --platform  check these platforms, separated by commas, instead of the ones the files show:
+              ${MODULES.map((m) => m.platform).join(", ")}
+  --json      print the findings as JSON
+  --help      print this
+
+Exits with 1 when it finds an error, 2 when it can't run the checks, and 0 otherwise.`;
+
+function main(args: string[]): number {
+  const stop = (message: string) => {
+    console.error(`${message}\nRun with --help for usage.`);
+    return 2;
+  };
+  let json = false;
+  let only: string[] | undefined;
+  const dirs: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const [flag, inline] = args[i].startsWith("--") ? args[i].split(/=(.*)/s) : [args[i]];
+    if (flag === "--help" || flag === "-h") {
+      console.log(USAGE);
+      return 0;
+    }
+    if (flag === "--json" && inline === undefined) json = true;
+    else if (flag === "--platform") {
+      const value = inline ?? args[++i];
+      const names = (value ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+      if (!names.length || value?.startsWith("-")) return stop(`--platform needs a name, such as --platform render. Known: ${MODULES.map((m) => m.platform).join(", ")}`);
+      only = [...(only ?? []), ...names];
+    } else if (flag.startsWith("-")) return stop(`unknown option: ${args[i]}`);
+    else dirs.push(args[i]);
   }
+  const unknown = only?.filter((p) => !MODULES.some((m) => m.platform === p));
+  if (unknown?.length) return stop(`unknown platform: ${unknown.join(", ")}. Known: ${MODULES.map((m) => m.platform).join(", ")}`);
+  if (dirs.length > 1) return stop(`preflight checks one app directory at a time, and got ${dirs.length}: ${dirs.join(", ")}`);
+  const dir = dirs[0] ?? ".";
+  const root = resolve(dir);
+  if (!statSync(root, { throwIfNoEntry: false })?.isDirectory()) return stop(`${dir} is not a directory`);
+
   const { platforms, findings } = preflight(root, only);
+  // with no package.json, no platform, and no finding, the checks had nothing to read, which isn't a pass
+  if (!findings.length && platforms.length === 1 && !openRepo(root).exists("package.json")) {
+    return stop(`${dir} has no package.json and no platform config, so there was nothing to check. Give preflight the app's own directory.`);
+  }
   console.log(json ? JSON.stringify({ platforms: platforms.map((p) => p.platform), findings }, null, 2) : report(dir, platforms, findings));
-  process.exit(findings.some((f) => f.severity === "error") ? 1 : 0);
+  return findings.some((f) => f.severity === "error") ? 1 : 0;
 }
+
+// import.meta.main needs Node 24.2, so compare paths instead, resolving a symlink to the skill's folder
+const started = process.argv[1] && statSync(process.argv[1], { throwIfNoEntry: false }) ? realpathSync(process.argv[1]) : "";
+if (started === realpathSync(fileURLToPath(import.meta.url))) process.exitCode = main(process.argv.slice(2));

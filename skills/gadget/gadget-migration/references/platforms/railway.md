@@ -24,7 +24,7 @@ node path/to/skills/gadget-migration/scripts/preflight.ts path/to/new-app --plat
 | `railway/superuser-url` | The app's `DATABASE_URL` set to the template's URL while migrations create row-level security policies | `railway ssh --service web -- node -e 'new (require("@prisma/client").PrismaClient)().$queryRawUnsafe("select current_user").then((r) => { console.log(r); process.exit(0) })'` prints `app_user`, not `postgres` |
 | `railway/direct-url-pooler`, `railway/private-domain-url` | Prisma's `directUrl` variable set to `DATABASE_URL`, which PgBouncer takes over, and a URL built from `RAILWAY_PRIVATE_DOMAIN`, which PgBouncer and high availability don't update | The database's **Config** page shows whether Connection Pooling or high availability is on |
 | `railway/unknown-reference`, `railway/public-domain-scheme` | A `${{Name.VAR}}` reference to a service the file doesn't define (such as `Postgres` for `postgres`), and a URL variable set to the bare `RAILWAY_PUBLIC_DOMAIN` | `railway variable list --service web --kv` shows the resolved values |
-| `railway/redis-persistence` | BullMQ with a Redis that isn't the file's `redis()` helper: the dashboard's Redis template writes no append-only file | `railway connect redis`, then `CONFIG GET appendonly` prints `yes` |
+| `railway/redis-persistence` | BullMQ with a Railway Redis, from the dashboard's template or the `redis()` helper. The template writes no append-only file, and nothing documents whether the helper's Redis does | `railway connect redis`, then `CONFIG GET appendonly` prints `yes` |
 | `railway/ioredis-family` | A Redis connection with no `family`, on ioredis older than 5.8.2 | |
 | `railway/config-apply` | Every `.railway/railway.ts`: an apply deletes resources the file leaves out | `railway config plan --verbose`, then read every destructive line |
 | `railway/config-as-code` | `railway.json` or `railway.toml`, which new services ignore and old ones stop reading on 1 January 2027 | |
@@ -50,27 +50,28 @@ Run `db-check.sql` through the URL the app uses, as [common.md](common.md) says.
 
 ### Switch Redis to the append-only file
 
-For Redis added from the dashboard. Order matters: `CONFIG SET` writes the file from the data in memory, and a restart with the flag but no file starts empty.
+Do this for any Redis on Railway where `CONFIG GET appendonly` prints `no`. The dashboard's template always does. The `redis()` helper deploys the stock `redis:8.2` image from version 3.21.0 of the `railway` package on, and Railway doesn't document its start command, so check it after the first deploy. Order matters: `CONFIG SET` writes the file from the data in memory, and a restart with the flag but no file starts empty.
 
 ```bash
 railway connect redis
-# in the redis-cli it opens:
+# in the redis-cli it opens. Stop here if the first command prints yes:
+CONFIG GET appendonly
 CONFIG SET appendonly yes
 INFO persistence
 # repeat INFO persistence until it shows aof_rewrite_in_progress:0 and aof_last_bgrewrite_status:ok
 ```
 
-Then add `--appendonly yes` to the start command in the Redis service's **Settings** > **Deploy**, as the guide shows. Against `redis:8.2` with the template's flags, 1,000 BullMQ jobs survived a `SIGKILL` this way, and 1,000 more added a second before another `SIGKILL` survived too.
+Then add `--appendonly yes` to the start command in the Redis service's **Settings** > **Deploy**, as [the guide](https://docs.gadget.dev/guides/moving-to-another-platform/railway#keep-queued-jobs-through-a-redis-restart) shows for the template's command. Against `redis:8.2` with the template's flags, 1,000 BullMQ jobs survived a `SIGKILL` this way, and 1,000 more added a second before another `SIGKILL` survived too.
 
 ### The project file, with staging and the gaps closed
 
-This is the guide's file, with its domain port and `PORT=3000`, plus four changes: staging gets its own domain; the worker starts with `node`, so any package manager works; the cron service and the switch to `DATABASE_UNPOOLED_URL` each wait for a constant you flip at the right step; and the web service gets the bucket's variables. `ctx.environment` is the environment you linked with `railway link`, such as `staging`.
+Web, worker, cron, Postgres, Redis, and a bucket for both environments. Staging gets its own domain, and the worker starts with `node`, so any package manager works. The cron service and the switch to `DATABASE_UNPOOLED_URL` each wait for a constant you flip at the right step. The web service gets the bucket's variables. `ctx.environment` is the environment you linked with `railway link`, such as `staging`.
 
 ```typescript
 // in .railway/railway.ts
 import { bucket, defineRailway, github, postgres, preserve, project, redis, ref, service } from "railway/iac";
 
-// set to true in the cutover's Move scheduled work step: a cron service runs as soon as it's applied
+// set to true in the cutover's Move tokens step: a cron service runs as soon as it's applied
 const SCHEDULED_WORK_MOVED = false;
 // set to true once the database's Connection Pooling is on, which points its DATABASE_URL at PgBouncer
 const POOLED = false;
@@ -81,6 +82,7 @@ export default defineRailway((ctx) => {
   const source = github("my-org/my-app");
 
   const db = postgres("postgres", { region });
+  // turn its append-only file on before the queue holds real jobs, as above
   const queue = redis("redis", { region });
   const files = bucket("files", { region: "iad" });
 
@@ -124,7 +126,7 @@ export default defineRailway((ctx) => {
     // compiled by npm run build, as in common.md
     start: "node build/worker.js",
     replicas: { [region]: 1 },
-    // longer than the 12-minute job, so a deploy lets it finish
+    // longer than your longest job, 12 minutes here, so a deploy lets it finish
     deploy: { drainingSeconds: 900 },
     env,
   });
@@ -133,6 +135,7 @@ export default defineRailway((ctx) => {
     ? [
         service("prune-audit-logs", {
           source,
+          // the enqueue script in common.md, compiled
           start: "node build/enqueue-prune-audit-logs.js",
           replicas: { [region]: 1 },
           deploy: { cronSchedule: "0 2 * * *" },
@@ -198,15 +201,15 @@ export async function loader({ params }: { params: Record<string, string | undef
 
 The order in [cutover.md](../cutover.md) holds. On Railway, per [Cut over to the new platform](https://docs.gadget.dev/guides/moving-to-another-platform/railway#cut-over-to-the-new-platform):
 
-- **Before the day:** the Redis switch above, and `drainingSeconds` on the web and worker. Both take effect on the next deploy, not during the cutover.
-- **Backfill:** add one job per store to your queue so the worker runs it on Railway. `railway run` runs on your computer, which Shopify's allowlist rejects with `403`.
-- **Load records** from a **PostgreSQL dump (.sql)** exported to a ZIP or S3, through `railway connect`, because the database takes no connections from outside Railway ([Load your records](https://docs.gadget.dev/guides/moving-to-another-platform/railway#load-your-records)).
-- **Move scheduled work:** set `SCHEDULED_WORK_MOVED = true`, run `railway config plan`, check it adds only the cron service, and apply.
-- **Before `shopify app deploy`:** the domain shows a green check, the web service passed its health check, and Serverless is off.
+- **Prepare:** the Redis switch above, and `drainingSeconds` on the web and worker. Both take effect on the next deploy, not during the cutover.
+- **The backfill, also in Prepare:** add one job per store to your queue so the worker runs it on Railway. `railway run` runs on your computer, which Shopify's allowlist rejects with `403`.
+- **Load records (Prepare and Catch up)** from a **PostgreSQL dump (.sql)** exported to a ZIP or S3, through `railway connect`, because the database takes no connections from outside Railway ([Load your records](https://docs.gadget.dev/guides/moving-to-another-platform/railway#load-your-records)).
+- **Move tokens:** once the jobs that call Shopify have a token, set `SCHEDULED_WORK_MOVED = true`, run `railway config plan`, check it adds only the cron service, and apply.
+- **Switch URLs and webhooks:** before `shopify app deploy`, the domain shows a green check, the web service passed its health check, and Serverless is off.
 - **Rolling back:** a rollback restores an older image and its variables, within the image retention your plan gives, on Railway's [plans page](https://docs.railway.com/pricing/plans#image-retention-policy). Migrations stay applied ([Moving back](../cutover.md#moving-back)).
 
 ## What wasn't verified
 
-Run locally: the project file typechecked with TypeScript 5.9.3 against `railway` 3.16.0 and evaluated for production and staging with the package's own functions; the append-only switch, its wrong order, and the way back on `redis:8.2` (8.2.11) with the template's start command and BullMQ 6.7.3; `railwayapp/redis:8.2`, the `redis()` helper's image, under `linux/amd64` emulation (`appendonly yes`, `noeviction`, no `docker-entrypoint.sh`); the bucket client and route against the AWS SDK 3.1165.0, offline; the `P1002` lock through PgBouncer 1.25.2, the version of Railway's pgbouncer image; `ENOTFOUND` for an IPv6-only name in a `node:22-slim` container; and ioredis's default `family` from 5.3.2 to 6.0.0.
+Run locally: the project file typechecked with TypeScript 5.9.3 against `railway` 3.16.0 and 3.26.0, and evaluated for production and staging with the package's own functions; the append-only switch, its wrong order, and the way back on `redis:8.2` (8.2.11) with the template's start command and BullMQ 6.7.3; `railwayapp/redis:8.2`, the `redis()` helper's image before `railway` 3.21.0, under `linux/amd64` emulation (`appendonly yes`, `noeviction`, no `docker-entrypoint.sh`); the bucket client and route against the AWS SDK 3.1165.0, offline; the `P1002` lock through PgBouncer 1.25.2, while Railway's image has since moved to 1.26.2; `ENOTFOUND` for an IPv6-only name in a `node:22-slim` container; and ioredis's default `family` from 5.3.2 to 6.0.0.
 
-Not run, because they need a Railway account: `railway config plan` and `apply` (the IaC engine ships in the CLI and needs a linked project), whether a bucket's variables resolve through `ref(files, "BUCKET")`, the port Railway injects as `PORT` for a domain, whether an apply deletes a PgBouncer service or recovery bucket the file leaves out, and the CLI commands above (their flags come from `railway --help` in CLI 5.71.0). pnpm not passing `SIGTERM` on is the guide's test, not this file's. That new services ignore `railway.json`, the 90-day bucket limit, the `RAILWAY_BUCKET_NAME` warning, the SMTP block, and Serverless `502`s come from Railway's docs and the guide's fact-check.
+Not run, because they need a Railway account: the start command of a Redis that `redis()` creates, `railway config plan` and `apply` (the IaC engine ships in the CLI and needs a linked project), whether a bucket's variables resolve through `ref(files, "BUCKET")`, the port Railway injects as `PORT` for a domain, whether an apply deletes a PgBouncer service or recovery bucket the file leaves out, and the CLI commands above (their flags come from `railway --help` in CLI 5.71.0). pnpm not passing `SIGTERM` on is the guide's test, not this file's. That new services ignore `railway.json`, the 90-day bucket limit, the `RAILWAY_BUCKET_NAME` warning, the SMTP block, and Serverless `502`s come from Railway's docs and the guide's fact-check.

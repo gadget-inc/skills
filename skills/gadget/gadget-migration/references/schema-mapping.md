@@ -75,7 +75,7 @@ create unique index widget_sku_per_shop on widget (shop_id, lower(sku));
 
 Gadget enforces uniqueness with an index of its own, so exported records never break this one. Like Gadget, the index allows any number of rows where the column is null. Prisma's `@@unique` can't express `lower()`, so keep this index in a SQL migration.
 
-**Required rejects empty strings on Gadget.** Use `not null` plus `check (name <> '')` for text. Gadget checks `required` and the other validations only when an action saves a record, so rows written through the Internal API, or saved before you added the validation, can still be null or empty. Count them before you add the constraint:
+**Required rejects empty strings on Gadget.** Use `not null` plus `check (name <> '')` for text. Every validation runs when an action saves a record. The Internal API runs only required and unique, and its required check accepts an empty string. So rows written through it can hold an empty string or break any other validation, and rows saved before you added a validation can be null too. Count them before you add the constraint:
 
 ```sql
 -- in db/checks/widget_missing_names.sql
@@ -141,7 +141,7 @@ Keep the `coalesce` for a model with no exported records: there `max(id)` is nul
 // in prisma/schema.prisma
 model ShopifyShop {
   id               BigInt   @id // Shopify's id, never generated
-  myshopifyDomain  String   @map("myshopify_domain")
+  myshopifyDomain  String   @unique @map("myshopify_domain") // findUnique needs @unique
   state            String   @default("installed")
   orders           ShopifyOrder[]
   widgets          Widget[]
@@ -188,7 +188,7 @@ model Widget {
 - **Generating new ids.** Every relationship breaks. Keep the exported ids.
 - **Adding foreign keys before checking for orphans.** The migration fails on records Gadget allowed.
 - **No index on `shop_id`.** Every store-scoped query reads the whole table, and nothing fails until the table grows.
-- **Adding `not null` before counting nulls.** Validations never checked records written through the Internal API.
+- **Adding `not null` or a `check` before counting the rows that break it.** Rows saved before the validation existed were never checked, and the Internal API skips every validation except required and unique.
 - **A case-sensitive unique index.** Allows duplicates Gadget rejected.
 - **A table named `user`.** A syntax error in Postgres. Use `users`.
 - **Forgetting `setval`.** The first insert after import fails with a duplicate key.

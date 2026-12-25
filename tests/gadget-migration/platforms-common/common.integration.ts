@@ -52,6 +52,8 @@ describe("assets typecheck", () => {
       for (const name of ["shopify-signatures.ts", "bigcommerce-signed-payload.ts"]) writeFileSync(join(dir, name), readFileSync(join(skillDir, "assets", name)));
       typecheck(here, [dir], { types: ["node"], lib: ["ES2023"] });
       typecheck(here, [dir], { types: [], lib: ["ES2023", "DOM", "DOM.Iterable"] });
+      // an option many projects add to strict
+      typecheck(here, [dir], { types: ["node"], lib: ["ES2023"], noUncheckedIndexedAccess: true });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -61,6 +63,8 @@ describe("assets typecheck", () => {
 describe("db-check.sql", { skip: !DATABASE_URL && "set DATABASE_URL to a superuser connection" }, () => {
   let url: string;
   before(() => {
+    // an earlier run's databases hold grants to the role, which would stop it from being dropped
+    for (const name of ["ok", "none", "owner", "policies", "views"]) psql(urlFor(DATABASE_URL!, "postgres"), ["-qc", `drop database if exists common_it_dbcheck_${name} with (force)`]);
     url = createDatabase("common_it_dbcheck");
     const setup = psql(url, [
       "-qc",
@@ -69,7 +73,7 @@ describe("db-check.sql", { skip: !DATABASE_URL && "set DATABASE_URL to a superus
        create extension if not exists vector schema public;
        create table audit_log (id bigint primary key, shop_id bigint, embedding vector(3));
        alter table audit_log enable row level security;
-       create policy audit_log_shop on audit_log to common_it_app using (shop_id = current_setting('app.shop_id')::bigint);
+       create policy audit_log_shop on audit_log to common_it_app using (shop_id = nullif(current_setting('app.shop_id', true), '')::bigint);
        create table widget (id bigint primary key);
        alter table widget enable row level security;
        grant select on all tables in schema public to common_it_app;`,
@@ -85,6 +89,18 @@ describe("db-check.sql", { skip: !DATABASE_URL && "set DATABASE_URL to a superus
         .filter((cells) => cells.length === 3 && cells[1] && cells[0] !== "check")
         .map(([check, status, detail]) => [check, { status, detail }])
     );
+
+  const app = (database: string) => urlFor(DATABASE_URL!, database, "common_it_app", "pw");
+  const check = (database: string) => {
+    const run = psql(app(database), ["-f", dbCheck]);
+    assert.equal(run.status, 0, run.stderr);
+    return rows(run.stdout);
+  };
+  // another database, set up as the superuser, whose public tables and views the app's role can read
+  const fresh = (database: string, sql: string) => {
+    const setup = psql(createDatabase(database), ["-qv", "ON_ERROR_STOP=1", "-c", `${sql}\ngrant select on all tables in schema public to common_it_app;`]);
+    assert.equal(setup.status, 0, setup.stderr);
+  };
 
   it("reports a superuser that owns the tables", () => {
     const run = psql(url, ["-f", dbCheck]);
@@ -103,6 +119,129 @@ describe("db-check.sql", { skip: !DATABASE_URL && "set DATABASE_URL to a superus
     assert.equal(result["tables with no policy for this role"].status, "problem");
     assert.match(result["tables with no policy for this role"].detail, /public\.widget/);
     assert.doesNotMatch(result["tables with no policy for this role"].detail, /audit_log/);
+  });
+
+  it("passes a role with a read policy on every table, and only lists the tables without row-level security", () => {
+    fresh("common_it_dbcheck_ok", `
+      create table audit_log (id bigint primary key, shop_id bigint);
+      alter table audit_log enable row level security;
+      create policy audit_log_shop on audit_log using (shop_id = nullif(current_setting('app.shop_id', true), '')::bigint);
+      create table plan (id bigint primary key);
+      create view audit_log_invoker with (security_invoker = true) as select * from audit_log;
+      create view plan_names as select * from plan;`);
+    const result = check("common_it_dbcheck_ok");
+    for (const name of ["role bypasses row-level security", "owns tables with row-level security", "tables with no policy for this role", "views that skip row-level security"]) {
+      assert.equal(result[name].status, "ok", name);
+    }
+    assert.equal(result["readable tables without row-level security"].status, "info");
+    assert.match(result["readable tables without row-level security"].detail, /^1 table\(s\).*public\.plan$/);
+  });
+
+  it("lists the tables when no table has row-level security at all", () => {
+    fresh("common_it_dbcheck_none", "create table audit_log (id bigint primary key, shop_id bigint);");
+    const result = check("common_it_dbcheck_none");
+    assert.equal(result["readable tables without row-level security"].status, "info");
+    assert.match(result["readable tables without row-level security"].detail, /public\.audit_log/);
+  });
+
+  it("reports tables owned by a role the app's role inherits from", () => {
+    fresh("common_it_dbcheck_owner", `
+      drop role if exists common_it_owner;
+      create role common_it_owner nologin;
+      grant common_it_owner to common_it_app;
+      create table audit_log (id bigint primary key, shop_id bigint);
+      insert into audit_log values (1, 7);
+      alter table audit_log owner to common_it_owner;
+      alter table audit_log enable row level security;
+      create table forced (id bigint primary key);
+      alter table forced owner to common_it_owner;
+      alter table forced enable row level security, force row level security;`);
+    try {
+      // the row this check is about: no policy, and the role still reads everything
+      assert.match(psql(app("common_it_dbcheck_owner"), ["-Atc", "select count(*) from audit_log"]).stdout, /^1$/m);
+      const result = check("common_it_dbcheck_owner");
+      assert.equal(result["owns tables with row-level security"].status, "problem");
+      assert.match(result["owns tables with row-level security"].detail, /public\.audit_log/);
+      assert.doesNotMatch(result["owns tables with row-level security"].detail, /public\.forced/);
+      // force applies to the owner, so with no policy it reads 0 rows
+      assert.equal(result["tables with no policy for this role"].status, "problem");
+      assert.match(result["tables with no policy for this role"].detail, /: public\.forced$/);
+    } finally {
+      psql(DATABASE_URL!, ["-qc", "revoke common_it_owner from common_it_app"]);
+    }
+  });
+
+  it("doesn't count a policy that lets the role read nothing", () => {
+    fresh("common_it_dbcheck_policies", `
+      drop role if exists common_it_group;
+      create role common_it_group nologin;
+      grant common_it_group to common_it_app with inherit false;
+      create table insert_only (id bigint primary key);
+      create policy p on insert_only for insert with check (true);
+      create table restrictive_only (id bigint primary key);
+      create policy p on restrictive_only as restrictive using (true);
+      create table other_role (id bigint primary key);
+      create policy p on other_role to common_it_group using (true);
+      create table readable (id bigint primary key);
+      create policy p on readable for select using (true);
+      insert into insert_only values (1);
+      insert into restrictive_only values (1);
+      insert into other_role values (1);
+      alter table insert_only enable row level security;
+      alter table restrictive_only enable row level security;
+      alter table other_role enable row level security;
+      alter table readable enable row level security;`);
+    const count = psql(app("common_it_dbcheck_policies"), ["-Atc", "select (select count(*) from insert_only) + (select count(*) from restrictive_only) + (select count(*) from other_role)"]);
+    assert.match(count.stdout, /^0$/m);
+    const result = check("common_it_dbcheck_policies");
+    assert.equal(result["tables with no policy for this role"].status, "problem");
+    assert.match(result["tables with no policy for this role"].detail, /: public\.insert_only, public\.other_role, public\.restrictive_only$/);
+  });
+
+  it("reports the views that return every store's rows, and no others", () => {
+    fresh("common_it_dbcheck_views", `
+      drop role if exists common_it_view_owner;
+      create role common_it_view_owner nologin;
+      create table widget (id bigint primary key, shop_id bigint);
+      insert into widget values (1, 7), (2, 8);
+      alter table widget enable row level security;
+      create policy widget_shop on widget using (shop_id = nullif(current_setting('app.shop_id', true), '')::bigint);
+      create table plan (id bigint primary key);
+      create view definer as select * from widget;
+      create view invoker_true with (security_invoker = true) as select * from widget;
+      create view invoker_on with (security_invoker = on) as select * from widget;
+      create view invoker_bare with (security_invoker) as select * from widget;
+      create view invoker_off with (security_invoker = false) as select * from widget;
+      create view through_definer with (security_invoker = true) as select * from definer;
+      create view through_invoker as select * from invoker_true;
+      create materialized view stored as select * from invoker_true;
+      create view plan_view as select * from plan;
+      create schema hidden;
+      create view hidden.inner_view as select * from widget;
+      create view through_hidden with (security_invoker = true) as select * from hidden.inner_view;
+      grant usage on schema hidden to common_it_app;
+      grant select on hidden.inner_view to common_it_app;
+      -- its owner has no way around the policies, so they apply to it
+      create view plain_owner as select * from widget;
+      alter view plain_owner owner to common_it_view_owner;
+      grant select on widget to common_it_view_owner;`);
+    const names = ["definer", "invoker_true", "invoker_on", "invoker_bare", "invoker_off", "through_definer", "through_invoker", "stored", "through_hidden", "hidden.inner_view", "plain_owner"];
+    // what Postgres itself does, with store 7 set: 1 row through the policies, 2 without them
+    const counts = Object.fromEntries(names.map((name) => [name, psql(app("common_it_dbcheck_views"), ["-Atc", `set app.shop_id = '7'`, "-Atc", `select count(*) from ${name}`]).stdout.trim().split("\n").at(-1)]));
+    assert.deepEqual(names.filter((name) => counts[name] === "2"), ["definer", "invoker_off", "through_definer", "stored", "through_hidden", "hidden.inner_view"]);
+    assert.equal(names.filter((name) => counts[name] === "1").length, 5);
+    const result = check("common_it_dbcheck_views");
+    assert.equal(result["views that skip row-level security"].status, "problem");
+    // through_definer and through_hidden are fixed by fixing the view they read
+    assert.match(result["views that skip row-level security"].detail, /^4 view\(s\).*: hidden\.inner_view, public\.definer, public\.invoker_off, public\.stored\. Run alter view/);
+  });
+
+  it("names its rows the way common.md does", () => {
+    const reference = readFileSync(join(skillDir, "references/platforms/common.md"), "utf8");
+    const result = check("common_it_dbcheck_ok");
+    const documented = [...reference.matchAll(/^\| (role bypasses|owns tables|tables with no policy|views that|pgvector|port|connections)([^|]*) \|/gm)].map((m) => `${m[1]}${m[2]}`.trim());
+    assert.equal(documented.length, 7);
+    for (const name of documented) assert.ok(result[name], name);
   });
 
   it("reports pgvector in a schema the role can't use or doesn't search", () => {
@@ -214,6 +353,9 @@ describe("the BullMQ worker", { skip: !REDIS_URL && "set REDIS_URL to a Redis or
       join(dir, "app/services/external.server.ts"),
       'export async function notifyExternalSystem(orderId: string) {\n  console.log(`job ${orderId} started`);\n  await new Promise((r) => setTimeout(r, 2000));\n  console.log(`job ${orderId} finished`);\n}\n'
     );
+    // the app's own code that the worker imports; the tests queue only external jobs
+    writeFileSync(join(dir, "app/services/webhooks.server.ts"), "export async function handleWebhook(_job: { shop: string; topic: string; payload: unknown }) {}\n");
+    writeFileSync(join(dir, "app/services/scheduled.server.ts"), "export async function runScheduledJob(_name: string) {}\n");
     // the build:worker script from the reference, run as written
     const pkg = JSON.parse(block("common.md", "package.json").replace(/^\/\/.*\n/, ""));
     execFileSync(join(here, "node_modules/.bin/esbuild"), pkg.scripts["build:worker"].split(" ").slice(1), { cwd: dir });

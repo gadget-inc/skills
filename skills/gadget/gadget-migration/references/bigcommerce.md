@@ -69,6 +69,8 @@ if (!payload) return new Response(null, { status: 401 });
 // payload.storeHash, payload.user.id, payload.user.email, payload.owner.id
 ```
 
+It returns `null` for a token that is invalid or malformed, and throws when the client ID or secret is missing.
+
 ### ❌ Decoding without verifying
 
 ```typescript

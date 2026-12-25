@@ -1,8 +1,8 @@
 // Checks for apps moving to Cloudflare. references/platforms/cloudflare.md explains each one.
 import { DOCS, type CheckModule, type Finding, type Repo } from "./types.ts";
 import { keyLine, lineAt, lineOf, parseJsoncWithLines, parseToml } from "./read-config.ts";
-import { expandScripts } from "./common.ts";
-import { blocks, calls, closing, mask, skipString, skipTemplate } from "./source-scan.ts";
+import { expandScripts, prismaSchema } from "./common.ts";
+import { blocks, calls, closing, importsPackage, mask, packageImport, skipString, skipTemplate } from "./source-scan.ts";
 
 const GUIDE = `${DOCS}/cloudflare`;
 const REF = "references/platforms/cloudflare.md";
@@ -283,7 +283,7 @@ const POSTGRES_ONLY: SqlRule[] = [
     pattern: /\b(pg_\w*advisory\w*)\s*\(/i,
     what: (m) => `${m[1]}, a Postgres advisory lock`,
     error: (m) => `no such function: ${m[1]}`,
-    fix: "Take a lease from the guide's ShopGate Durable Object instead, named for the job, with a limit of 1.",
+    fix: `Take a lease from the ShopGate Durable Object in ${REF} instead, named for the job, with a limit of 1.`,
     docs: `${GUIDE}#limit-concurrency-per-store`,
   },
   {
@@ -407,10 +407,10 @@ function d1Findings(repo: Repo, db: Databases, w: Wrangler | null): Finding[] {
   }
 
   // Prisma on D1: a sqlite schema in an app with a D1 binding
-  const schemaPath = repo.find(/(^|\/)schema\.prisma$/)[0];
-  // comments blanked, so a note about Unsupported("vector(1536)") isn't a field
-  const schema = schemaPath ? (repo.read(schemaPath) ?? "").replace(/\/\/.*$/gm, (c) => " ".repeat(c.length)) : "";
-  if (schemaPath && /datasource\s+\w+\s*\{[^}]*provider\s*=\s*"sqlite"/.test(schema)) {
+  const prisma = prismaSchema(repo);
+  if (prisma?.provider === "sqlite") {
+    // comments are blanked, so a note about Unsupported("vector(1536)") isn't a field
+    const { file: schemaPath, text: schema } = prisma;
     const models = [...schema.matchAll(/^model\s+(\w+)\s*\{/gm)];
     const names = new Set(models.map((m) => m[1]));
     for (const m of models) {
@@ -499,6 +499,44 @@ function wideTable(file: string, line: number, table: string, columns: number, w
 
 // ---------------------------------------------------------------------------------------------
 
+// Whether a dependency range can install version 2 or later: a tag such as latest, no upper bound, or a
+// range that names it.
+function allowsMajor2(range: string): boolean {
+  return range.split("||").some((part) => {
+    const text = part.trim();
+    if (text === "" || /^(latest|\*|x|X)$/.test(text)) return true;
+    const majors = [...text.matchAll(/(<|>=?|\^|~|=)?\s*v?(\d+)(?:\.[\dxX*]+)*(?:-[\w.]+)?/g)].map((m) => ({ operator: m[1] ?? "", major: Number(m[2]) }));
+    if (!/^[\^~<>=v\d]/.test(text) || !majors.length || majors.some((m) => m.operator === "<")) return false;
+    return majors.some((m) => m.major >= 2 || m.operator.startsWith(">"));
+  });
+}
+
+// Version 2 of the Vite plugin stops when it finds a Wrangler configuration file and no cloudflare.config.ts.
+function vitePluginFindings(repo: Repo, file: string): Finding[] {
+  const range = repo.dependencies()["@cloudflare/vite-plugin"];
+  if (range === undefined || repo.exists("cloudflare.config.ts")) return [];
+  let locked: string | undefined;
+  try {
+    locked = JSON.parse(repo.read("package-lock.json") ?? "{}").packages?.["node_modules/@cloudflare/vite-plugin"]?.version;
+  } catch {
+    // an unreadable lockfile leaves the range from package.json
+  }
+  const installed = Number(locked?.split(".")[0]) >= 2;
+  if (!installed && !allowsMajor2(range)) return [];
+  return [
+    {
+      id: "cloudflare/vite-plugin-v2",
+      severity: "error",
+      file: "package.json",
+      line: lineOf(repo.read("package.json") ?? "", '"@cloudflare/vite-plugin"'),
+      message: `This app's configuration is in ${file}, and "${range}" ${installed ? `installed @cloudflare/vite-plugin ${locked}` : "lets npm install version 2 of @cloudflare/vite-plugin"}. Version 2 reads cloudflare.config.ts instead, so the dev server and the build stop.`,
+      error: `Found \`${file}\` but no \`cloudflare.config.ts\`.`,
+      fix: "Run npm install --save-dev @cloudflare/vite-plugin@^1, or move to cloudflare.config.ts with npx cf migrate (https://developers.cloudflare.com/workers/vite-plugin/v2-beta/). The guide and the checks here read Wrangler's file.",
+      docs: `${GUIDE}#run-shopify-s-app-template-on-workers`,
+    },
+  ];
+}
+
 function configFindings(repo: Repo, w: Wrangler): Finding[] {
   const findings: Finding[] = [];
   const envs = Object.entries(w.config.env ?? {}) as [string, any][];
@@ -580,7 +618,7 @@ function configFindings(repo: Repo, w: Wrangler): Finding[] {
         file: w.file,
         line: w.line([...scope.path, "triggers", "crons"]),
         message: `${scope.name} declares ${crons.length} Cron Trigger${crons.length === 1 ? "" : "s"}, which start running when this deploys. Deployed before the switch, each scheduled job runs in Gadget and here.`,
-        fix: 'Before the switch, check the Worker\'s Settings > Trigger events in the Cloudflare dashboard: production should have no Cron Triggers until the cutover\'s "Move scheduled work" deploy. To turn them off, deploy "crons": [], because removing the triggers section leaves deployed schedules running.',
+        fix: 'Before the switch, check the Worker\'s Settings > Trigger events in the Cloudflare dashboard: production should have no Cron Triggers until the cutover\'s Move tokens step. To turn them off, deploy "crons": [], because removing the triggers section leaves deployed schedules running.',
         docs: `${GUIDE}#cut-over-to-the-new-platform`,
       });
     }
@@ -770,13 +808,13 @@ function codeFindings(repo: Repo, elsewhere: string | null, db: Databases): Find
       });
     }
 
-    if (!hasAdapter && !prismaReported && /from\s+["']@prisma\/client["']/.test(text)) {
+    if (!hasAdapter && !prismaReported && importsPackage(text, "@prisma/client")) {
       prismaReported = true;
       findings.push({
         id: "cloudflare/prisma-client",
         severity: "error",
         file,
-        line: lineOf(text, /from\s+["']@prisma\/client["']/),
+        line: lineOf(text, packageImport("@prisma/client")),
         message: "This imports Prisma's default client, as Shopify's template does, and no Prisma driver adapter is installed. The default client doesn't load on Workers, so every request fails.",
         error: 'Error: No such module "assets/.prisma/client/default".',
         fix: d1Only
@@ -802,7 +840,7 @@ function codeFindings(repo: Repo, elsewhere: string | null, db: Databases): Find
 
     // a database client created when the module loads, which the next request can't use
     const moduleClient = text.match(/^(?:export\s+)?(?:const|let|var)\s+\w+\s*(?::[^=]+)?=\s*(?:new\s+(?:Client|Pool)\s*\(|postgres\s*\()/m);
-    if (moduleClient && /from\s+["'](pg|postgres)["']/.test(text)) {
+    if (moduleClient && (importsPackage(text, "pg") || importsPackage(text, "postgres"))) {
       findings.push({
         id: "cloudflare/module-scope-client",
         severity: "error",
@@ -815,7 +853,7 @@ function codeFindings(repo: Repo, elsewhere: string | null, db: Databases): Find
       });
     }
 
-    if (/from\s+["']@shopify\/shopify-app-session-storage-kv["']/.test(text)) {
+    if (importsPackage(text, "@shopify/shopify-app-session-storage-kv")) {
       findings.push({
         id: "cloudflare/kv-session-storage",
         severity: "warning",
@@ -827,7 +865,7 @@ function codeFindings(repo: Repo, elsewhere: string | null, db: Databases): Find
       });
     }
 
-    if (/from\s+["']bullmq["']/.test(text) && /new\s+Worker\s*\(/.test(text)) {
+    if (importsPackage(text, "bullmq") && /new\s+Worker\s*\(/.test(text)) {
       findings.push({
         id: "cloudflare/long-running-worker",
         severity: elsewhere ? "warning" : "error",
@@ -919,6 +957,7 @@ export const cloudflare: CheckModule = {
     } else if (w) {
       findings.push(...configFindings(repo, w));
     }
+    if (w) findings.push(...vitePluginFindings(repo, w.file));
     const config = w && !("error" in w) ? w : null;
     const db = databases(repo, config);
     findings.push(...scriptFindings(repo, config), ...codeFindings(repo, processHost(repo, config), db));

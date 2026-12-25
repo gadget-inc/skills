@@ -27,7 +27,7 @@ done
 # readers before the web app, so every message a new web revision sends has a worker that knows it
 az containerapp update --resource-group "$RG" --name my-app-worker --image "$IMAGE" >/dev/null
 for job in my-app-long-jobs prune-audit-logs; do
-  # prune-audit-logs exists only after the cutover's Move scheduled work step
+  # prune-audit-logs exists only after the cutover's Move tokens step
   if az containerapp job show --resource-group "$RG" --name "$job" >/dev/null 2>&1; then
     az containerapp job update --resource-group "$RG" --name "$job" --image "$IMAGE" >/dev/null
   fi

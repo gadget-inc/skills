@@ -45,7 +45,7 @@ What the script can't see:
 
 | You see | Cause | Fix |
 |---|---|---|
-| `ERROR: Version mismatch detected while running in CI. This won't end well. Aborting.`, then `CLI version: 4.8.4` and `- @trigger.dev/sdk@4.8.3`. Outside CI: `X Error: Your @trigger.dev packages don't match the CLI version (4.8.4).` | `npx trigger.dev@latest deploy` after a new CLI shipped | Run the CLI version your packages pin, such as `npx trigger.dev@4.8.3 deploy`, or add `trigger.dev` to `devDependencies` at the SDK's version (`trigger-dev/cli-latest`, [Deploy tasks](https://docs.gadget.dev/guides/moving-to-another-platform/trigger-dev#deploy-tasks)) |
+| `ERROR: Version mismatch detected while running in CI. This won't end well. Aborting.`, then `CLI version: 4.8.4` and `- @trigger.dev/sdk@4.8.3`. Outside CI: `X Error: Your @trigger.dev packages don't match the CLI version (4.8.4).` | `npx trigger.dev@latest deploy` after a new CLI shipped | Run the CLI version your packages pin, `npx trigger.dev@<your SDK version> deploy --env prod`, or add `trigger.dev` to `devDependencies` at the SDK's version (`trigger-dev/cli-latest`, [Deploy tasks](https://docs.gadget.dev/guides/moving-to-another-platform/trigger-dev#deploy-tasks)) |
 | `Property 'maxDuration' is missing in type` from `tsc` on `trigger.config.ts` | No `maxDuration` | Set it above your longest action, such as `900` for Gadget's 15-minute maximum |
 | `MAX_DURATION_EXCEEDED`, status **Timed out** | An attempt ran longer than `maxDuration`. `onFailure` doesn't run | Raise `maxDuration`, or split the task ([Check your host's time limits](https://docs.gadget.dev/guides/moving-to-another-platform/trigger-dev#check-your-host-s-time-limits)) |
 | A run stays `QUEUED` and never starts | Triggered with another environment's key, or a negative `priority` on an empty queue | Use the environment's key; pass `0` for `low`. A run with no priority counts as 0, so `default` needs `300` |
@@ -93,7 +93,7 @@ export default defineConfig({
 });
 ```
 
-Deploy with the CLI version the packages pin, from the same CI job that holds each environment's secrets: `npx trigger.dev@4.8.3 deploy` for production and `npx trigger.dev@4.8.3 deploy --env staging` for staging. `TRIGGER_ACCESS_TOKEN` authenticates the deploy; `TRIGGER_SECRET_KEY` doesn't.
+Deploy with the CLI version the packages pin, from the same CI job that holds each environment's secrets: `npx trigger.dev@<your SDK version> deploy --env prod` for production and `--env staging` for staging. Always pass `--env`: without it, a `TRIGGER_ACCESS_TOKEN` that holds an environment's API key deploys to that key's environment. `TRIGGER_SECRET_KEY` doesn't authenticate a deploy. Use 4.8.5 or later, a [security release](https://github.com/triggerdotdev/trigger.dev/releases/tag/v4.8.5) for the Node.js your tasks run on, and 4.9.10 or later with `runtime: "node-26"`.
 
 ### Tasks on a shared limit
 
@@ -147,7 +147,10 @@ export const notifyExternalSystemOfUpdateTask = task({
 
 ```typescript
 // in app/services/jobs.server.ts
-import { idempotencyKeys, tasks, type AnyTask, type TaskIdentifier, type TaskPayload } from "@trigger.dev/sdk";
+import { idempotencyKeys, tasks, type AnyTask } from "@trigger.dev/sdk";
+
+// tasks.trigger's own parameter types, because SDK 4.9.0 changed them from TaskIdentifier and TaskPayload
+type TriggerArgs<TTask extends AnyTask> = Parameters<typeof tasks.trigger<TTask>>;
 
 export interface EnqueueOptions {
   shopId: string;
@@ -164,7 +167,7 @@ const DAY = 24 * 60 * 60 * 1000;
 const MAX_DURATION_MS = 900 * 1000;
 
 // Call after the transaction commits, never inside it. Import tasks with `import type`.
-export async function enqueue<TTask extends AnyTask>(id: TaskIdentifier<TTask>, payload: TaskPayload<TTask>, options: EnqueueOptions) {
+export async function enqueue<TTask extends AnyTask>(id: TriggerArgs<TTask>[0], payload: TriggerArgs<TTask>[1], options: EnqueueOptions) {
   const delayMs = options.startAt ? Math.max(0, options.startAt.getTime() - Date.now()) : 0;
   // global like Gadget's id: since SDK 4.3.1, a raw string from inside a task is scoped to that run
   const idempotencyKey = options.id ? await idempotencyKeys.create(options.id, { scope: "global" }) : undefined;
@@ -178,11 +181,11 @@ export async function enqueue<TTask extends AnyTask>(id: TaskIdentifier<TTask>, 
 }
 ```
 
-In the guide's `handleOrderCreated`, the trigger after the commit becomes ``await enqueue<typeof notifyExternalSystemTask>("notify-external-system", { shopId: String(shopId), orderId: String(order.id) }, { shopId: String(shopId), id: `order-created-${order.id}` })``, with the task imported by `import type`. An `api.enqueue` that ran only when the write changed something, such as after `record.changed("financialStatus")`, can't move after the commit, because a retry after a failed trigger finds nothing changed and triggers nothing. Insert it into the outbox from [actions-and-transactions.md](../actions-and-transactions.md#a-job-that-must-never-be-lost) inside the transaction, and have `drainOutbox` call `enqueue` with `id: job.id`.
+In `handleOrderCreated` from [actions-and-transactions.md](../actions-and-transactions.md), the `add` after the commit becomes ``await enqueue<typeof notifyExternalSystemTask>("notify-external-system", { shopId: String(shopId), orderId: String(order.id) }, { shopId: String(shopId), id: `order-created-${order.id}` })``, with the task imported by `import type`. An `api.enqueue` that ran only when the write changed something, such as after `record.changed("financialStatus")`, can't move after the commit, because a retry after a failed trigger finds nothing changed and triggers nothing. Insert it into the outbox from [actions-and-transactions.md](../actions-and-transactions.md#a-job-that-must-never-be-lost) inside the transaction, and have `drainOutbox` call `enqueue` with `id: job.id`.
 
 ### A scheduled action, attached at cutover
 
-A declarative `cron` starts running with the first production deploy. A scheduled task with no `cron` deploys idle, and a script attaches the schedule in the cutover's "Move scheduled work" step:
+A declarative `cron` starts running with the first production deploy. A scheduled task with no `cron` deploys idle, and a script attaches the schedule in the cutover's **Move tokens** step. The guide's version declares the `cron` and deploys the task in that step instead; both start it at the same point:
 
 ```typescript
 // in app/trigger/prune-audit-logs.ts
@@ -237,7 +240,7 @@ if (process.argv[1]?.endsWith("attach-schedules.ts")) {
 }
 ```
 
-Whether a schedule can use `window: "0m"` depends on your plan ([pricing page](https://trigger.dev/pricing)). `check-trigger-env.ts` lists the variables your tasks read, from preflight's `trigger-dev/env-vars` finding, that an environment doesn't have:
+`window: "0m"` starts each run at its cron time, in place of the default [60-minute window](https://trigger.dev/docs/tasks/scheduled#default-window). `check-trigger-env.ts` lists the variables your tasks read, from preflight's `trigger-dev/env-vars` finding, that an environment doesn't have:
 
 ```typescript
 // in scripts/check-trigger-env.ts
@@ -290,16 +293,17 @@ if (process.argv[1]?.endsWith("requeue-scheduled-jobs.ts") && process.argv[2]) {
 
 ## Cutover
 
-The order in [cutover.md](../cutover.md) and the guide's [Cut over to the new platform](https://docs.gadget.dev/guides/moving-to-another-platform/trigger-dev#cut-over-to-the-new-platform) hold. What changes with Trigger.dev:
+The order in [cutover.md](../cutover.md) and the guide's [Cut over to the new platform](https://docs.gadget.dev/guides/moving-to-another-platform/trigger-dev#cut-over-to-the-new-platform) hold. The bold names are the main guide's steps. What changes with Trigger.dev:
 
-- **Before the day:** deploy the tasks to production with no declarative `cron`, and check that `schedules.list()` with the production key returns nothing active.
-- **Allow your new host to call Shopify:** add Trigger.dev's static addresses next to your host's entries and Gadget's ASN, as [Call Shopify from your tasks](https://docs.gadget.dev/guides/moving-to-another-platform/trigger-dev#call-shopify-from-your-tasks) describes, and run Shopify's allowlist test again after the tasks' first calls.
-- **Move scheduled work:** turn off Gadget's scheduler triggers, then run `scripts/attach-schedules.ts` and `scripts/requeue-scheduled-jobs.ts` with the production key.
+- **Prepare:** deploy the tasks to production with no declarative `cron`, and check that `schedules.list()` with the production key returns nothing active.
+- **Prepare, the IP allowlist:** add Trigger.dev's static addresses next to your host's entries and Gadget's ASN, as [Call Shopify from your tasks](https://docs.gadget.dev/guides/moving-to-another-platform/trigger-dev#call-shopify-from-your-tasks) describes, and run Shopify's allowlist test again after the tasks' first calls.
+- **Prepare to stop Gadget:** turn off Gadget's scheduler triggers, run `scripts/requeue-scheduled-jobs.ts` with the production key, and cancel the same jobs in Gadget.
+- **Move tokens:** run `scripts/attach-schedules.ts` with the production key, once the jobs that call Shopify have a token.
 - **Deploys during the move:** a run uses the version deployed when it started, and so do its retries, so a fix deploys for new runs only. Replay old runs from the dashboard.
 - **Moving back:** `node scripts/attach-schedules.ts --detach`, then turn Gadget's scheduler triggers back on. Delayed runs already triggered still run; cancel them with `runs.cancel(id)`.
 
 ## What wasn't verified
 
-Every TypeScript block typechecks with `@trigger.dev/sdk` and `@trigger.dev/build` 4.8.3 and TypeScript 5.9.3. `enqueue`, the two scripts, and `check-trigger-env.ts` ran against a local stand-in for Trigger.dev's API, which checked the requests the SDK sends: `concurrencyKey`, `priority`, `delay`, and an `idempotencyKeyTTL` that outlasts the delay. The version mismatch error was reproduced with the 4.8.3 and 4.8.4 CLIs and SDK.
+Every TypeScript block typechecks with `@trigger.dev/sdk` and `@trigger.dev/build` 4.8.3 and 4.9.10, and TypeScript 5.9.3. `enqueue`, the two scripts, and `check-trigger-env.ts` ran against a local stand-in for Trigger.dev's API, which checked the requests the SDK sends: `concurrencyKey`, `priority`, `delay`, and an `idempotencyKeyTTL` that outlasts the delay. The version mismatch error was reproduced with the 4.8.3 and 4.8.4 CLIs and SDK.
 
 Not run here: a real Trigger.dev instance, cloud or self-hosted, so the queue's per-store limit, priority, retries, schedules, `syncEnvVars`, `prismaExtension`, and the run statuses come from the guide's measurements on self-hosted 4.8.3 and from Trigger.dev's docs. Whether the server treats a schedule with no declarative `cron` as idle until `schedules.create` comes from the [scheduled tasks](https://trigger.dev/docs/tasks/scheduled) page, and which key types the schedules and environment variable endpoints accept wasn't checked. The Prisma row is Prisma's own message for a client that was never generated, not one seen from a deployed task.

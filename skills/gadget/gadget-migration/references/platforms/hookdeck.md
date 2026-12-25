@@ -34,7 +34,7 @@ What the script can't see:
 - **A store's webhooks still on their way to Gadget.** `node scripts/hookdeck.ts pending store-a.myshopify.com` lists the store's events on the Gadget connections that are queued, waiting for a retry, held, or failed.
 - **Throughput.** Hookdeck delivers to each destination no faster than the project's throughput limit. The project's [Quotas](https://dashboard.hookdeck.com/settings/project/quotas) page shows it, and a delivery policy above it has no effect.
 - **The header prefix.** A custom prefix in the project settings renames `x-hookdeck-signature`, and the route's check then rejects every delivery. Keep the default.
-- **Cleanup against retention.** `select min(received_at), count(*) from processed_webhook;` should show nothing older than the cleanup's window, and that window must be longer than the retention your plan gives, on Hookdeck's [pricing page](https://hookdeck.com/pricing).
+- **Cleanup against retention.** `select min(processed_at), count(*) from processed_webhook;` should show nothing older than the cleanup's window, and that window must be longer than the retention your plan gives, on Hookdeck's [pricing page](https://hookdeck.com/pricing).
 
 ## Failure signatures
 
@@ -71,7 +71,7 @@ create table moved_store (
 );
 
 -- the cleanup deletes by age; without an index each run scans the whole table. Run outside a transaction.
-create index concurrently if not exists processed_webhook_received_at_idx on processed_webhook (received_at);
+create index concurrently if not exists processed_webhook_processed_at_idx on processed_webhook (processed_at);
 ```
 
 The check constraint turns a typo such as `Store-A.myshopify.com ` into an error at insert, instead of a store whose webhooks go nowhere.
@@ -223,7 +223,7 @@ Before a store's first filter write, the Gadget connections need the same retry 
 
 ### The `processed_webhook` cleanup
 
-[shopify-webhooks.md](../shopify-webhooks.md) records each webhook id in `processed_webhook` (the guide names the column `processed_at` where the skill uses `received_at`). Behind Hookdeck a row has to outlive the plan's retention, because a bulk retry within that window would otherwise run the work again:
+[shopify-webhooks.md](../shopify-webhooks.md) records each webhook id in `processed_webhook`. Behind Hookdeck a row has to outlive the plan's retention, because a bulk retry within that window would otherwise run the work again:
 
 ```typescript
 // in app/jobs/prune-processed-webhooks.server.ts
@@ -242,7 +242,7 @@ export async function pruneProcessedWebhooks(retentionDays = Number(process.env.
       delete from processed_webhook
       where webhook_id in (
         select webhook_id from processed_webhook
-        where received_at < now() - make_interval(days => ${keepDays}::int)
+        where processed_at < now() - make_interval(days => ${keepDays}::int)
         limit ${batchSize}::int
       )`;
     deleted += n;
@@ -258,7 +258,7 @@ if (process.argv[1]?.endsWith("prune-processed-webhooks.server.ts")) {
 
 ## Cutover
 
-The order in [cutover.md](../cutover.md) and the guide's [Cut over to the new platform](https://docs.gadget.dev/guides/moving-to-another-platform/hookdeck#cut-over-to-the-new-platform) hold. With the script, each step of [Move one store at a time](https://docs.gadget.dev/guides/moving-to-another-platform/hookdeck#move-one-store-at-a-time) becomes:
+The order in [cutover.md](../cutover.md) and the guide's [Cut over to the new platform](https://docs.gadget.dev/guides/moving-to-another-platform/hookdeck#cut-over-to-the-new-platform) hold. The connection is created and tested in the main guide's **Prepare**, its URLs go into `shopify.app.toml` in **Switch URLs and webhooks**, and the Gadget connections must have nothing pending before **Move tokens**. With the script, each step of [Move one store at a time](https://docs.gadget.dev/guides/moving-to-another-platform/hookdeck#move-one-store-at-a-time) becomes:
 
 - **Steps 2 and 3, stop its webhooks to Gadget and send them to the new app:** `insert into moved_store (shop_domain) values ('store-a.myshopify.com');`, then `node scripts/hookdeck.ts filters --apply`. Then delete the store's per-store subscriptions with [cutover.md](../cutover.md#delete-per-store-webhook-subscriptions)'s script and Gadget's token for the store: the metafield-model ones on framework 1.7+, all of them before 1.7, where `filters --apply` writes only the new app's filter and `pending` prints `[]` at once.
 - **Step 4, wait for Gadget:** repeat `node scripts/hookdeck.ts pending store-a.myshopify.com` until it prints `[]`, retry or note any `FAILED` events, then wait for Gadget's Queues page.

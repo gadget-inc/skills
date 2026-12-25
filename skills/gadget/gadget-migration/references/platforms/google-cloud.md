@@ -65,7 +65,7 @@ It reads `gcloud` commands in shell scripts, CI workflows, and `cloudbuild.yaml`
 
 With Cloud Tasks, Cloud SQL, Secret Manager, and Cloud Storage, one project per environment: `my-app-staging` and `my-app-production`. Each script takes the environment, so both are set up and deployed the same way. The image is the template's Dockerfile with `RUN npx prisma generate` before `RUN npm run build` and `CMD ["npm", "run", "start"]`, like the one in [fly-io.md](fly-io.md#complete-examples) without Supercronic.
 
-Every account, role, and binding the guide names, in one script. Run it as a project owner once per project, and again after the first deploy, because the last section needs `my-app-worker` to exist:
+Every API, account, role, binding, and queue the guide names, in one script. Run it as a project owner once per project, and again after the first deploy, because the last section needs `my-app-worker` to exist:
 
 ```bash
 # in scripts/gcp-iam.sh
@@ -79,6 +79,12 @@ NUMBER="$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')"
 sa() { echo "$1@${PROJECT}.iam.gserviceaccount.com"; }
 grant_project() { gcloud projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:$1" --role="$2" --condition=None --quiet >/dev/null; }
 grant_on_account() { gcloud iam service-accounts add-iam-policy-binding "$1" --project="$PROJECT" --member="serviceAccount:$2" --role="$3" --quiet >/dev/null; }
+
+# iamcredentials signs URLs, and pubsub is only for webhooks that Shopify publishes to Pub/Sub
+gcloud services enable run.googleapis.com sqladmin.googleapis.com cloudtasks.googleapis.com cloudscheduler.googleapis.com secretmanager.googleapis.com \
+  artifactregistry.googleapis.com cloudbuild.googleapis.com iamcredentials.googleapis.com pubsub.googleapis.com --project="$PROJECT"
+gcloud artifacts repositories describe my-app --project="$PROJECT" --location="$REGION" >/dev/null 2>&1 ||
+  gcloud artifacts repositories create my-app --project="$PROJECT" --location="$REGION" --repository-format=docker
 
 # each service runs as its own account, never the Compute Engine default; tasks-invoker, scheduler,
 # and pubsub-invoker only sign the tokens that call the private worker; my-app-migrate runs only the migration job
@@ -101,6 +107,15 @@ for name in my-app-web my-app-worker; do
   # signed reads and uploads; Object User, not Viewer plus Creator, so an upload to a key in use can replace the file
   gcloud storage buckets add-iam-policy-binding "$BUCKET" --member="serviceAccount:$(sa "$name")" --role=roles/storage.objectUser >/dev/null
 done
+
+# gcloud builds submit runs as this account, which has no roles where the organization policy on default accounts is on
+grant_project "${NUMBER}-compute@developer.gserviceaccount.com" roles/cloudbuild.builds.builder
+
+# webhooks gets Gadget's 10 attempts, 2 seconds apart and doubling; scheduled runs one job at a time
+gcloud tasks queues describe webhooks --project="$PROJECT" --location="$REGION" >/dev/null 2>&1 ||
+  gcloud tasks queues create webhooks --project="$PROJECT" --location="$REGION" --max-attempts=10 --min-backoff=2s --max-doublings=9 --max-backoff=600s
+gcloud tasks queues describe scheduled --project="$PROJECT" --location="$REGION" >/dev/null 2>&1 ||
+  gcloud tasks queues create scheduled --project="$PROJECT" --location="$REGION" --max-attempts=7 --min-backoff=1s --max-doublings=5 --max-backoff=60s --max-concurrent-dispatches=1
 
 # only the migration job reads postgres's URL, as its own account; the services read app_user's from database-url
 grant_project "$(sa my-app-migrate)" roles/cloudsql.client
@@ -142,7 +157,7 @@ FILES_BUCKET: my-app-production-files
 
 `staging.env.yaml` has the same keys with staging's values.
 
-The IAM script creates the secrets but not the app's database role. Create `app_user` with SQL as [Rewrite permissions and shop tenancy](https://docs.gadget.dev/guides/moving-to-another-platform/google-cloud#rewrite-permissions-and-shop-tenancy) shows, then put its URL in `database-url` and the `postgres` URL in `migrate-database-url`.
+The IAM script creates the secrets but not the database. Create the instance and `shopify_app` as [Map your models to database tables](https://docs.gadget.dev/guides/moving-to-another-platform/google-cloud#map-your-models-to-database-tables) shows and `app_user` with SQL as [Rewrite permissions and shop tenancy](https://docs.gadget.dev/guides/moving-to-another-platform/google-cloud#rewrite-permissions-and-shop-tenancy) shows, then put its URL in `database-url` and the `postgres` URL in `migrate-database-url`.
 
 The deploy, with the guide's order (one image, migrations once, worker before web) and the two traffic commands that undo a pinned rollback:
 
@@ -301,7 +316,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 };
 ```
 
-Call ``enqueueForShop(shopId, "tasks/notify-external-system", { orderId }, { key: `notify-${orderId}` })`` from a task route, never a webhook or page request: when a reactivating queue outlasts its 3 tries, the route answers `500` and Cloud Tasks retries the whole task. It's the guide's [`enqueueForShop`](https://docs.gadget.dev/guides/moving-to-another-platform/google-cloud#limit-concurrency-per-store) on this file's `enqueue`. Every action that used `external-${shopId}` on Gadget calls it with its own route, so they share the store's 2 dispatches.
+Call ``enqueueForShop(shopId, "tasks/notify-external-system", { orderId }, { key: `notify-${orderId}` })`` from a task route, never a webhook or page request: when a reactivating queue outlasts its 3 tries, the route answers `500` and Cloud Tasks retries the whole task. The guide's [Limit concurrency per store](https://docs.gadget.dev/guides/moving-to-another-platform/google-cloud#limit-concurrency-per-store) covers when one queue per store fits. Every action that used `external-${shopId}` on Gadget calls it with its own route, so they share the store's 2 dispatches.
 
 Stores installed under Gadget never run the new install code, so create their queues before the switch, since a new queue takes minutes to become available. `createShopQueue` ignores a queue that exists, so the script can run again:
 
@@ -348,16 +363,16 @@ A manual `gcloud scheduler jobs run` sends the next run's time or no header, so 
 
 The guide's [Choose a compute service](https://docs.gadget.dev/guides/moving-to-another-platform/google-cloud#choose-a-compute-service) and [Limit connections from Cloud Run](https://docs.gadget.dev/guides/moving-to-another-platform/google-cloud#limit-connections-from-cloud-run) cover these. The checks enforce what a moved app gets wrong: with Managed Connection Pooling on, `--execution-environment=gen2` on both services, and Direct VPC egress to port 5432 instead of the built-in connection for the migration job and any `LISTEN` worker. A worker pool runs the fixed `--instances` count. AlloyDB's `postgres` owns the tables its migrations create, as Cloud SQL's does, so `google-cloud/owner-skips-rls` applies unchanged.
 
-The guide's [signed URL helpers](https://docs.gadget.dev/guides/moving-to-another-platform/google-cloud#search-files-and-other-services) work as written once the IAM script has run.
+Signed URLs from `@google-cloud/storage`'s `file.getSignedUrl()` need no key file once the IAM script has run, because it lets each service sign as itself ([Search, files, and other services](https://docs.gadget.dev/guides/moving-to-another-platform/google-cloud#search-files-and-other-services)).
 
 ## Cutover
 
 The order in [cutover.md](../cutover.md) and the guide's [cutover section](https://docs.gadget.dev/guides/moving-to-another-platform/google-cloud#cut-over-to-the-new-platform) holds. On Google Cloud:
 
-- **The allowlist outside the United States.** Gadget's `396982` already covers Cloud Run in the United States. Elsewhere, add the region's country, such as Belgium for `europe-west1`, or add a Cloud NAT address next to `396982`. That address covers only services and jobs deployed with `--network=default --subnet=default --vpc-egress=all-traffic`, so give those flags to each one that calls Shopify, the backfill job included ([IP allowlists](https://docs.gadget.dev/guides/moving-to-another-platform/google-cloud#ip-allowlists)).
-- **Scheduler jobs run as soon as they exist.** Create them paused (`gcloud scheduler jobs create http ...` then `gcloud scheduler jobs pause prune-audit-logs --location=us-central1`) and resume them in the "Move scheduled work" step.
-- **Per-store queues for existing stores.** Run `scripts/create-shop-queues.ts` before the switch, and again after the final load, for stores that installed in between. `enqueueForShop` covers a store missed after that.
-- **Load records as `postgres`**, from a **PostgreSQL dump (.sql)** exported to a ZIP or S3, with `migrate-database-url`, because the load writes every store's rows without `app.shop_id` ([Rewrite permissions and shop tenancy](https://docs.gadget.dev/guides/moving-to-another-platform/google-cloud#rewrite-permissions-and-shop-tenancy)). The Cloud SQL Auth Proxy works until pooling is on. After that, the final load connects straight to port 5432, which bypasses the pool.
+- **Prepare, the allowlist outside the United States:** Gadget's `396982` already covers Cloud Run in the United States. Elsewhere, add the region's country, such as Belgium for `europe-west1`, or add a Cloud NAT address next to `396982`. That address covers only services and jobs deployed with `--network=default --subnet=default --vpc-egress=all-traffic`, so give those flags to each one that calls Shopify, the backfill job included ([IP allowlists](https://docs.gadget.dev/guides/moving-to-another-platform/google-cloud#ip-allowlists)).
+- **Prepare, the first load:** load records as `postgres`, from a **PostgreSQL dump (.sql)** exported to a ZIP or S3, with `migrate-database-url`, because the load writes every store's rows without `app.shop_id` ([Rewrite permissions and shop tenancy](https://docs.gadget.dev/guides/moving-to-another-platform/google-cloud#rewrite-permissions-and-shop-tenancy)). The Cloud SQL Auth Proxy works until pooling is on. After that, connect straight to port 5432, which bypasses the pool.
+- **Prepare and Catch up, per-store queues for existing stores:** run `scripts/create-shop-queues.ts` before the switch, and again after the final load, for stores that installed in between. `enqueueForShop` covers a store missed after that.
+- **Move tokens:** scheduler jobs run as soon as they exist, so create them paused (`gcloud scheduler jobs create http ...` then `gcloud scheduler jobs pause prune-audit-logs --location=us-central1`) and resume them in this step.
 - **Deploys don't cut off jobs.** Requests in progress finish on the old revision. An instance stopped for other reasons gets 10 seconds after `SIGTERM`, so the task's retry is what saves the job.
 - **Rollback:** `gcloud run services update-traffic my-app-web --to-revisions=<revision>=100`, then the next `scripts/deploy.sh` moves traffic back to the latest. It doesn't undo migrations.
 
@@ -365,7 +380,7 @@ The order in [cutover.md](../cutover.md) and the guide's [cutover section](https
 
 No Google Cloud project was used, so nothing was deployed and no IAM grant was tested. Run locally on 10 November 2026:
 
-- Every `gcloud` command in `scripts/gcp-iam.sh` and `scripts/deploy.sh` was parsed by Google Cloud SDK 593.0.0 in its Docker image, unauthenticated: a misspelled flag or a bad value such as `--timeout=abc` fails before the login check, and none did.
+- Every `gcloud` command in `scripts/gcp-iam.sh` and `scripts/deploy.sh` was parsed by Google Cloud SDK 593.0.0 in its Docker image, unauthenticated: a misspelled flag or a bad value such as `--timeout=abc` fails before the login check, and none did. The commands for the APIs, the image repository, the build account, and the `webhooks` and `scheduled` queues were added later and checked only against Google's reference pages.
 - `app/tasks.server.ts` and the task route typecheck with `@google-cloud/tasks` 7.3.1 and TypeScript 5.9.3. Their retry paths ran against a stubbed `CloudTasksClient`, not Cloud Tasks.
 - The `Detected an empty appUrl configuration` and `Missing values for:` errors came from `@shopify/shopify-app-react-router` 3.0.2 with each variable removed.
 

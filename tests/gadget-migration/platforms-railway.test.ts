@@ -82,8 +82,22 @@ describe("Railway checks on railway-bad", () => {
 describe("Railway checks on railway-good", () => {
   it("leaves only the reminders that hold for every project file", () => {
     const findings = railwayFindings(fixture("railway-good"));
-    // the hand-built app_user URL needs its host changed once PgBouncer or high availability is on
-    assert.deepEqual(findings.map(where), [`manual railway/private-domain-url ${IAC}:10`, `manual railway/config-apply ${IAC}:undefined`]);
+    // the hand-built app_user URL needs its host changed once PgBouncer or high availability is on, and
+    // nothing in the file shows whether the Redis it creates writes an append-only file
+    assert.deepEqual(findings.map(where), [`manual railway/private-domain-url ${IAC}:10`, `manual railway/config-apply ${IAC}:undefined`, `manual railway/redis-persistence ${IAC}:7`]);
+  });
+
+  it("asks for the append-only check on a Redis from redis() too, and points at the call", () => {
+    const found = railwayFindings(fixture("railway-good")).find((f) => f.id === "railway/redis-persistence")!;
+    assert.match(readFileSync(join(fixture("railway-good"), IAC), "utf8").split("\n")[found.line! - 1], /\bredis\(/);
+    assert.match(found.message, /doesn't document whether the Redis that redis\(\) creates writes an append-only file/);
+    assert.match(found.fix, /CONFIG GET appendonly/);
+    // an app with no queue has no jobs to lose
+    const dir = copyOf("railway-good");
+    const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+    delete pkg.dependencies.bullmq;
+    writeFileSync(join(dir, "package.json"), JSON.stringify(pkg));
+    assert.ok(!railwayFindings(dir).some((f) => f.id === "railway/redis-persistence"));
   });
 });
 
@@ -96,6 +110,7 @@ describe("the project file in railway.md", () => {
       "manual railway/config-apply",
       "manual railway/cron-before-cutover",
       "manual railway/private-domain-url",
+      "manual railway/redis-persistence",
     ]);
   });
 
@@ -134,7 +149,6 @@ describe("a project file the script can't read", () => {
     const dir = copyOf("railway-good");
     writeFileSync(join(dir, IAC), 'import config from "./generated.ts";\nexport default config;\n');
     const findings = railwayFindings(dir);
-    // with the file unread, it can't see a redis() helper either
     assert.deepEqual(findings.map((f) => `${f.severity} ${f.id}`), ["manual railway/config-unreadable", "manual railway/redis-persistence"]);
   });
 });

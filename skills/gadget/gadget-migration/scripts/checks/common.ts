@@ -1,7 +1,7 @@
 // Checks that apply on every host. references/platforms/common.md explains each one.
 import { DOCS, type CheckModule, type Finding, type Repo } from "./types.ts";
 import { dockerCommand, lineAt, lineOf, parseDockerfile } from "./read-config.ts";
-import { calls, closing, mask, nextToken, skipString, skipTemplate } from "./source-scan.ts";
+import { calls, closing, importsPackage, mask, nextToken, skipString, skipTemplate } from "./source-scan.ts";
 
 const REF = "references/platforms/common.md";
 
@@ -11,7 +11,7 @@ const NO_SLASH_VARS = ["SHOPIFY_APP_URL", "APP_URL", "RENDER_EXTERNAL_URL"];
 const HOST_ONLY_VARS = ["VERCEL_URL", "VERCEL_PROJECT_PRODUCTION_URL", "VERCEL_BRANCH_URL", "RAILWAY_PUBLIC_DOMAIN", "RAILWAY_PRIVATE_DOMAIN"];
 // what Gadget sets for an app's backend and frontend, from the docs guide's environment variables section.
 // Other GADGET_PUBLIC_ names are the app's own variables, which Gadget hands to the frontend.
-const GADGET_SET_VARS = ["GADGET_APP", "GADGET_APP_URL", "GADGET_ENV", "GADGET_PUBLIC_APP_SLUG", "GADGET_PUBLIC_APP_ENV", "GADGET_PUBLIC_SHOPIFY_APP_URL"];
+export const GADGET_SET_VARS = ["GADGET_APP", "GADGET_APP_URL", "GADGET_ENV", "GADGET_PUBLIC_APP_SLUG", "GADGET_PUBLIC_APP_ENV", "GADGET_PUBLIC_SHOPIFY_APP_URL"];
 
 // Where each argument of a call that takes a URL starts: both of new URL(input, base), and fetch's first.
 function urlArgumentStarts(text: string): Map<number, string> {
@@ -130,13 +130,42 @@ export function appUrlFindings(repo: Repo): Finding[] {
   return findings;
 }
 
+export interface PrismaSchema {
+  // the file with the datasource block. A schema can be split over several .prisma files in one folder.
+  file: string;
+  // its text with comments blanked, so indexes and lines still match the file
+  text: string;
+  // the datasource's provider. Prisma reads "postgres" as another name for "postgresql".
+  provider: string | undefined;
+  // the migrations folder, with no slash at the end
+  migrations: string;
+}
+
+export function prismaSchema(repo: Repo): PrismaSchema | null {
+  const read = (path: string) => (repo.read(path) ?? "").replace(/\/\/.*$/gm, (c) => " ".repeat(c.length));
+  const named = (path: string) => /(^|\/)schema\.prisma$/.test(path);
+  const files = repo.find(/\.prisma$/).sort((a, b) => Number(named(b)) - Number(named(a)));
+  const file = files.find((f) => /^\s*datasource\s+\w+\s*\{/m.test(read(f))) ?? files.find(named);
+  if (!file) return null;
+  const text = read(file);
+  const provider = text.match(/datasource\s+\w+\s*\{[^}]*provider\s*=\s*"([^"]+)"/)?.[1];
+  const dir = file.split("/").slice(0, -1);
+  // prisma.config.ts can name the folder: migrations: { path: "db/migrations" }, or path.join("db", "migrations")
+  const config = repo.find(/^(prisma\.config|\.config\/prisma)\.[mc]?[jt]s$/)[0];
+  const setting = config && /\bmigrations\s*:\s*\{[^{}]*?\bpath\s*:\s*(["'`][^"'`]+["'`]|(?:path\.)?(?:join|resolve)\([^)]*\))/.exec(mask(repo.read(config) ?? "", false))?.[1];
+  const configured = setting ? [...setting.matchAll(/["'`]([^"'`]+)["'`]/g)].map((m) => m[1]).join("/").replace(/^\.\//, "").replace(/\/+$/, "") : null;
+  const beside = [...dir, "migrations"].join("/");
+  // older versions of a split schema keep prisma/migrations beside prisma/schema/
+  const above = [...dir.slice(0, -1), "migrations"].join("/");
+  const has = (folder: string) => repo.files.some((f) => f.startsWith(`${folder}/`));
+  return { file, text, provider: provider === "postgres" ? "postgresql" : provider, migrations: configured ?? (!has(beside) && dir.length && has(above) ? above : beside) };
+}
+
 export function prismaFindings(repo: Repo): Finding[] {
   const findings: Finding[] = [];
-  const schemaPath = repo.find(/(^|\/)schema\.prisma$/).find((p) => !p.includes("node_modules")) ?? null;
-  if (!schemaPath) return findings;
-  const schema = repo.read(schemaPath) ?? "";
-  const provider = schema.match(/datasource\s+\w+\s*\{[^}]*provider\s*=\s*"([^"]+)"/)?.[1];
-  const dir = schemaPath.replace(/schema\.prisma$/, "");
+  const prisma = prismaSchema(repo);
+  if (!prisma) return findings;
+  const { file: schemaPath, text: schema, provider, migrations } = prisma;
 
   if (provider === "sqlite") {
     findings.push({
@@ -151,20 +180,20 @@ export function prismaFindings(repo: Repo): Finding[] {
   }
   if (provider !== "postgresql") return findings;
 
-  const lock = repo.read(`${dir}migrations/migration_lock.toml`);
+  const lock = repo.read(`${migrations}/migration_lock.toml`);
   if (lock && /provider\s*=\s*"sqlite"/.test(lock)) {
     findings.push({
       id: "common/sqlite-migration-lock",
       severity: "error",
-      file: `${dir}migrations/migration_lock.toml`,
+      file: `${migrations}/migration_lock.toml`,
       line: lineOf(lock, "sqlite"),
       message: "migration_lock.toml still says sqlite while the schema says postgresql.",
       error: "Error: P3019",
-      fix: "Delete prisma/migrations, then run prisma migrate dev --name init against a local Postgres database and commit the new folder.",
+      fix: `Delete ${migrations}, then run prisma migrate dev --name init against a local Postgres database and commit the new folder.`,
       docs: `${DOCS}#install-and-authenticate-merchants`,
     });
   }
-  for (const file of repo.find(new RegExp(`^${dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}migrations/[^/]+/migration\\.sql$`))) {
+  for (const file of repo.find(/\/migration\.sql$/).filter((f) => f.startsWith(`${migrations}/`))) {
     const sql = repo.read(file) ?? "";
     const match = sql.match(/\bDATETIME\b|\bAUTOINCREMENT\b|PRAGMA /);
     if (!match) continue;
@@ -175,7 +204,7 @@ export function prismaFindings(repo: Repo): Finding[] {
       line: lineOf(sql, match[0]),
       message: "This migration is written for SQLite, like the one in Shopify's app template, and fails on Postgres.",
       error: 'type "datetime" does not exist',
-      fix: "Delete prisma/migrations, then run prisma migrate dev --name init against a local Postgres database and commit the new folder before the first deploy.",
+      fix: `Delete ${migrations}, then run prisma migrate dev --name init against a local Postgres database and commit the new folder before the first deploy.`,
       docs: `${DOCS}#install-and-authenticate-merchants`,
     });
   }
@@ -193,7 +222,7 @@ export function dockerfileGeneratesPrisma(repo: Repo, dockerfile = "Dockerfile")
   const text = repo.read(dockerfile);
   if (!text) return false;
   const steps = parseDockerfile(text);
-  const schema = repo.find(/(^|\/)schema\.prisma$/)[0] ?? "prisma/schema.prisma";
+  const schema = prismaSchema(repo)?.file ?? "prisma/schema.prisma";
   // a COPY or ADD that brings in the schema: the whole build context, or a path such as prisma or prisma/schema.prisma
   const bringsSchema = (args: string) => {
     let words: string[];
@@ -313,7 +342,7 @@ function workerFindings(repo: Repo): Finding[] {
   const deps = repo.dependencies();
   for (const file of repo.sourceFiles()) {
     const text = repo.read(file);
-    if (!text || !/new Worker\s*\(/.test(text) || !/from\s+["']bullmq["']/.test(text)) continue;
+    if (!text || !/new Worker\s*\(/.test(text) || !importsPackage(text, "bullmq")) continue;
     // a "SIGTERM" anywhere counts, such as for (const s of ["SIGTERM", "SIGINT"]) process.on(s, ...), and so
     // does one in a file that imports this one and closes the worker it gets
     if (HANDLES_SIGTERM.test(text)) continue;
@@ -348,7 +377,7 @@ function workerFindings(repo: Repo): Finding[] {
     });
   }
   const bullmq = deps.bullmq?.match(/(\d+)/)?.[1];
-  if (bullmq && Number(bullmq) >= 6 && !deps.ioredis && repo.sourceFiles().some((f) => /from\s+["']ioredis["']/.test(repo.read(f) ?? ""))) {
+  if (bullmq && Number(bullmq) >= 6 && !deps.ioredis && repo.sourceFiles().some((f) => importsPackage(repo.read(f) ?? "", "ioredis"))) {
     findings.push({
       id: "common/bullmq-ioredis",
       severity: "error",
