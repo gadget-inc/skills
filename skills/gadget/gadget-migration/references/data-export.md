@@ -49,7 +49,7 @@ From S3, decompress `data.sql.gz` first. Use another schema, such as `gadget_exp
 
 ### What the export holds
 
-- Tables and columns are named with API identifiers, so quote mixed-case names such as `"createdAt"`. Namespaced models keep their namespace, and `manifest.json` maps names too long for Postgres to the ones the dump used. `id` is the primary key when you select it. There are no other constraints or indexes.
+- Tables and columns are named with API identifiers, so quote mixed-case names such as `"createdAt"`. Namespaced models keep their namespace, as in `"billing/invoice"`, and `manifest.json` maps names too long for Postgres to the ones the dump used. `id` is the primary key when you select it. There are no other constraints or indexes.
 - Ids, belongsTo fields, and numbers are `numeric` columns, and JSON Lines writes them as strings, to keep their precision. Rich text, files, role assignments, JSON, vectors, and multiple-value enums are `jsonb`.
 - A belongsTo field holds the parent's id under the field's name, such as `shop`. Rich text holds `{ markdown }`. Role assignments hold role keys, the `storageKey` of each role in `accessControl/permissions.gadget.ts`, such as `Role-Shopify-App` for `shopify-app-users`, so map them to the names your new code checks. File fields hold `fileName`, `mimeType`, and `byteSize`, plus the file's `path` in the export when it includes uploaded files.
 - Password fields, computed fields, and hasMany, hasOne, and hasManyThrough fields are left out. Export the join model of a hasManyThrough like any other model.
