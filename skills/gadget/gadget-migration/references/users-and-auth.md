@@ -15,7 +15,7 @@ This applies to apps with their own users, such as web apps that use Gadget's em
 
 ## Export users with their password hashes
 
-Use the Internal API export from [data-export.md](data-export.md) on the `user` model. Each password comes back as:
+Data export leaves password fields out, so use the Internal API script from [data-export.md](data-export.md) on the `user` model. Each password comes back as:
 
 ```json
 { "id": "42", "email": "jane@example.com", "emailVerified": true, "password": { "hash": "$2b$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy" } }

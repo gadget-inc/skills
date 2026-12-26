@@ -173,13 +173,13 @@ Then start the worker with `node build/worker.js`. `--packages=external` loads t
 
 ### Load records through any pooler
 
-The main guide's load script needs one connection for its whole run. When the only URL you can reach goes through a pooler in transaction mode, as on Cloud SQL with Managed Connection Pooling, run it as one transaction, so every statement stays on one server connection and the temporary table is dropped at the end:
+Loading from a Data export schema is one `insert` statement, so it works through any pooler. An NDJSON file from the Internal API script goes through a temporary table first, which needs one connection for the whole run. When the only URL you can reach goes through a pooler in transaction mode, as on Cloud SQL with Managed Connection Pooling, load the file as one transaction, so every statement stays on one server connection and the temporary table is dropped at the end:
 
 ```sql
 -- in scripts/load-widgets-pooled.sql
 -- run with: psql -1 "$DATABASE_URL" -f scripts/load-widgets-pooled.sql
 -- -1 runs the file as one transaction. Without it, the table is dropped as soon as it's created.
--- a run of the plain script through the pooler can leave its table on the server connection
+-- a run without -1 through the pooler can leave its table on the server connection
 drop table if exists pg_temp.widget_import;
 create temp table widget_import (record jsonb) on commit drop;
 

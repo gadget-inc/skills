@@ -4,7 +4,7 @@
 
 A Gadget file field hides a storage bucket. The field accepted uploads four ways, handed back a URL on every read, signed that URL when the field was private, and deleted the stored object when the record went away. On another platform each of those is code you write against a bucket.
 
-[data-export.md](data-export.md) covers copying the existing files out. This reference covers what the app does from then on. The inventory script lists every file field. The default `user` model has one, `profilePicture`, even when the app never uploads anything, so check whether the field is used before building for it.
+[data-export.md](data-export.md) covers getting the existing files out, in bulk with Data export or one at a time. This reference covers what the app does from then on. The inventory script lists every file field. The default `user` model has one, `profilePicture`, even when the app never uploads anything, so check whether the field is used before building for it.
 
 ## What the field did, and what replaces it
 

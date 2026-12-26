@@ -20,6 +20,8 @@ node path/to/skills/gadget-migration/scripts/inventory.ts . > MIGRATION_INVENTOR
 
 `scripts/inventory.ts` needs Node 22.18+ or 23.6+ and no dependencies. It lists every model with its field types, a suggested table name, which fields to export and which Shopify can backfill, the fields that need extra steps, relationships, computed views, actions with their triggers, `api.enqueue` calls and their options, scheduled actions, HTTP routes, roles and Gelly filters, frontend hooks, every extension with its type, environment variables, and the webhook topics and URLs in `shopify.app.toml`. Each section names the reference below that covers it. It scans action and frontend files as text, so confirm what it reports against the code.
 
+Read the report's **Completeness** section first. Exit code 1 means the script could not read part of the app, and 2 means it found no Gadget app: fix that and run it again before you plan from the report. The section also lists what only the code decides when it runs, such as `api.enqueue(api[task], {}, options)`. Check each of those by hand.
+
 ## Order of work
 
 1. **Choose the platform.** Each part of the app needs a replacement: database, job queue, scheduler, sign-in, file storage, email, search. Put the database in the same region as the servers: Gadget ran them side by side, so code that makes many small queries per request pays a longer round trip on each one when they are apart. Once it's chosen, read [references/platforms/common.md](references/platforms/common.md) and the platform's file below, and run `scripts/preflight.ts` on the new app after each step.
@@ -77,8 +79,7 @@ Use these when the inventory lists the feature:
 
 Plan around these. They are true today and may change:
 
-- **No direct database access.** Records leave through the data editor's CSV export or the API, at most 250 per request. A 2.4 million record model takes 9,600 requests.
-- **No bulk file download.** Each file leaves through its URL. Private file URLs expire 3 hours after you read the record.
+- **No direct database access.** Records leave through **Settings** > **Data export**, which a person starts in the Gadget editor. It copies them into your Postgres database, a ZIP, or an S3-compatible bucket, without password fields and without row filters. For those, use the Internal API, at most 250 records per request.
 - **No one-step token handoff.** You read each store's tokens through the Internal API and clear Gadget's refresh token yourself, in the order [references/shopify-tokens.md](references/shopify-tokens.md) gives. Public apps can use application-only access tokens for background work instead, which retire nothing Gadget holds.
 - **No secret values.** `ggt var get` reads non-secret environment variables only. Get secret values from the service that issued them. `ggt var list` prints every name, secrets included, so compare it with the names on the new host before the switch.
 - **No sessions.** Every signed-in user of a web app signs in again. Password hashes do move: they are standard bcrypt ([references/users-and-auth.md](references/users-and-auth.md)).

@@ -1,8 +1,11 @@
 // Run with: node --test "tests/**/*.test.ts"
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { describe, it } from "node:test";
 
 const script = fileURLToPath(new URL("../../skills/gadget/gadget-migration/scripts/inventory.ts", import.meta.url));
 const app = fileURLToPath(new URL("./fixtures/sample-app", import.meta.url));
@@ -67,7 +70,7 @@ describe("inventory.ts on the sample app", () => {
 
   it("finds triggers, background jobs, and schedules in actions", () => {
     assert.match(output, /`models\/shopifyOrder\/actions\/create` \| not callable from the API; webhooks: orders\/create; checks record\.changed; shop tenancy check; has onSuccess \|/);
-    assert.match(output, /enqueues `api\.notifyExternalSystem` with `queue`, `maxConcurrency`, `retries`, `id`/);
+    assert.match(output, /`api\/models\/shopifyOrder\/actions\/create\.ts:12` enqueues `api\.notifyExternalSystem` with `queue`, `maxConcurrency`, `retries`, `id`/);
     assert.match(output, /`actions\/pruneAuditLogs`: `\[\{ every: "day", at: "02:00 UTC" \}\]`/);
     assert.match(output, /`actions\/pruneAuditLogs` \| not callable from the API; scheduled; timeoutMS 900000; calls Shopify \|/);
   });
@@ -96,7 +99,7 @@ describe("inventory.ts on the sample app", () => {
 
   it("lists roles, filters, frontend hooks, and environment variables", () => {
     // the fixture's permissions file is indented with tabs
-    // the CSV export writes role keys, so a key that differs from the name is shown
+    // Data export writes role keys, so a key that differs from the name is shown
     assert.match(output, /Roles: `shopify-app-users` \(key `Role-Shopify-App`\), `unauthenticated`/);
     assert.match(output, /Gelly filter: `accessControl\/filters\/shopify\/widget\.gelly`/);
     assert.match(output, /2 files import the Gadget client/);
@@ -119,5 +122,137 @@ describe("inventory.ts on the sample app", () => {
     // theme app extensions keep `type` at the top level
     assert.match(output, /- `extensions\/product-badge`: `theme`\n/);
     assert.doesNotMatch(output, /single_line_text_field/);
+  });
+});
+
+// Runs the script on an app made of these files
+const apps: string[] = [];
+after(() => apps.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
+function inventory(files: Record<string, string>) {
+  const dir = mkdtempSync(join(tmpdir(), "gadget-inventory-"));
+  apps.push(dir);
+  for (const [file, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, file)), { recursive: true });
+    writeFileSync(join(dir, file), text);
+  }
+  return spawnSync(process.execPath, [script, dir], { encoding: "utf8" });
+}
+
+describe("inventory.ts on what one app can hide", () => {
+  it("counts Shopify fields in a v2 schema, where they are an object", () => {
+    const schema = `export const schema = { type: "gadget/model-schema/v2", storageKey: "DataModel-Shopify-Product", fields: {}, shopify: { fields: { title: true, handle: { filterIndex: false } } } };`;
+    const { stdout, status } = inventory({ "api/models/shopifyProduct/schema.gadget.ts": schema });
+    assert.equal(status, 0);
+    assert.match(stdout, /backfill the 2 Shopify fields from Shopify/);
+  });
+
+  it("finds enqueue calls in services, routes, and loaders, with their lines", () => {
+    const call = `export const go = async ({ api }) => {\n  await api.enqueue(api.example, {}, { priority: "high" });\n};\n`;
+    const { stdout } = inventory({
+      "api/services/example.ts": call,
+      "api/routes/POST-example.ts": call,
+      "web/routes/_index.tsx": call.replace("api.enqueue", "context.api.enqueue"),
+      "api/services/example.test.ts": call,
+      "api/services/old.ts": `// await api.enqueue(api.retired)\n`,
+    });
+    for (const file of ["api/services/example.ts", "api/routes/POST-example.ts", "web/routes/_index.tsx"]) {
+      assert.ok(stdout.includes(`\`${file}:2\` enqueues \`api.example\` with \`priority\``), file);
+    }
+    assert.doesNotMatch(stdout, /example\.test\.ts|api\.retired/);
+  });
+
+  it("tells a job id from an id in the action's input", () => {
+    const { stdout } = inventory({
+      "api/actions/a.ts": [
+        `await api.enqueue(api.example, { id: "item" });`,
+        `await api.enqueue(api.example, {}, { id: "job" });`,
+        `await api.enqueue(api.example, { note: "a, b (c" }, { /* one at a time */ queue: { name: "q", maxConcurrency: 1 }, id });`,
+        `await api.enqueue(api.example, {}, { queue: "id: x" });`,
+      ].join("\n"),
+    });
+    assert.match(stdout, /a\.ts:1` enqueues `api\.example` with default options\n/);
+    assert.match(stdout, /a\.ts:2` enqueues `api\.example` with `id`\n/);
+    assert.match(stdout, /a\.ts:3` enqueues `api\.example` with `queue`, `maxConcurrency`, `id`\n/);
+    assert.match(stdout, /a\.ts:4` enqueues `api\.example` with `queue`\n/);
+  });
+
+  it("reads through TypeScript casts", () => {
+    const { stdout } = inventory({ "api/actions/a.ts": `await (api as any).enqueue((api as any).example, {}, { retries: 1 });\nawait api.enqueue(api.other as any);\n` });
+    assert.match(stdout, /a\.ts:1` enqueues `api\.example` with `retries`\n/);
+    assert.match(stdout, /a\.ts:2` enqueues `api\.other` with default options\n/);
+    assert.doesNotMatch(stdout, /Check these by hand/);
+  });
+
+  it("asks for a check by hand when the action or the options are chosen at run time", () => {
+    const { stdout, status } = inventory({
+      "api/services/dispatch.ts": `await api.enqueue(api[task], {}, options);\nawait api.enqueue(api.example, {}, { ...defaults, id: "job" });\n`,
+    });
+    assert.equal(status, 0);
+    assert.match(stdout, /dispatch\.ts:1` enqueues an action chosen at run time, `api\[task\]`, with options the code builds: `options`/);
+    assert.match(stdout, /- `api\/services\/dispatch\.ts:1` picks the action to enqueue at run time/);
+    assert.match(stdout, /- `api\/services\/dispatch\.ts:1` builds its enqueue options in code/);
+    assert.match(stdout, /- `api\/services\/dispatch\.ts:2` builds its enqueue options in code/);
+  });
+
+  it("doesn't report an empty scheduler list as a schedule", () => {
+    const action = (scheduler: string) => `export const run = async () => {};\nexport const options = { triggers: { scheduler: ${scheduler} } };\n`;
+    const { stdout } = inventory({
+      "api/actions/off.ts": action("[]"),
+      "api/actions/commented.ts": action(`[\n// { every: "day" },\n]`),
+      "api/actions/on.ts": action(`[{ every: "day" }]`),
+    });
+    const scheduled = stdout.split("### Scheduled actions")[1].split("###")[0];
+    assert.match(scheduled, /actions\/on/);
+    assert.doesNotMatch(scheduled, /actions\/(off|commented)/);
+    assert.match(stdout, /`actions\/off` \| has an empty scheduler list, so no schedule runs it \|/);
+  });
+
+  it("flags extension requests to an address the file doesn't spell out", () => {
+    const { stdout } = inventory({
+      "api/actions/a.ts": "",
+      "extensions/upsell/shopify.extension.toml": `type = "ui_extension"\n`,
+      "extensions/upsell/src/generated.js": `import { API_ROOT } from "./config.generated";\nfetch(\`\${API_ROOT}/api/graphql\`, options);\n`,
+      "extensions/upsell/src/proxy.js": `fetch("/apps/my-app/offers");\n`,
+      "extensions/upsell/src/shopify.js": `fetch("shopify:admin/api/graphql.json", options);\n`,
+      "extensions/upsell/src/other.js": `fetch(\`https://api.example.com/items/\${id}\`);\n`,
+      "extensions/shared/format.js": `export const format = (x) => x;\n`,
+    });
+    assert.match(stdout, /`extensions\/upsell`: `ui_extension`\. May call Gadget in `extensions\/upsell\/src\/generated\.js`, `extensions\/upsell\/src\/proxy\.js`\n/);
+    assert.match(stdout, /- `extensions\/upsell\/src\/generated\.js` sends a request to an address the file doesn't spell out/);
+    assert.match(stdout, /`extensions\/shared`: shared code, not an extension/);
+  });
+});
+
+describe("inventory.ts when it can't read the app", () => {
+  it("says a complete inventory is complete", () => {
+    assert.match(output, /## Completeness\n\nEvery file the script looks for was read/);
+  });
+
+  it("exits 1 and names a model schema it can't load, and still reports the rest", () => {
+    const { stdout, stderr, status } = inventory({
+      "api/models/broken/schema.gadget.ts": "export const schema = {",
+      "api/models/widget/schema.gadget.ts": `export const schema = { storageKey: "w", fields: { name: { type: "string" } } };`,
+    });
+    assert.equal(status, 1);
+    assert.match(stdout, /\*\*Incomplete\.\*\*[^\n]*\n\n- could not load `api\/models\/broken\/schema\.gadget\.ts`/);
+    assert.match(stderr, /Incomplete inventory:\n- could not load `api\/models\/broken/);
+    assert.match(stdout, /\| `widget` \| `widget` \| custom \| 1 string \|/);
+  });
+
+  it("exits 1 on a permissions file it can't load, and calls the roles unknown", () => {
+    const { stdout, status } = inventory({ "api/actions/a.ts": "", "accessControl/permissions.gadget.ts": "export const permissions = {" });
+    assert.equal(status, 1);
+    assert.match(stdout, /Custom roles are unknown/);
+    assert.doesNotMatch(stdout, /No custom roles found/);
+  });
+
+  it("exits 2 with no report when the directory is empty or missing", () => {
+    const empty = inventory({});
+    assert.equal(empty.status, 2);
+    assert.equal(empty.stdout, "");
+    assert.match(empty.stderr, /No Gadget app found/);
+    const missing = spawnSync(process.execPath, [script, join(tmpdir(), "no-such-gadget-app")], { encoding: "utf8" });
+    assert.equal(missing.status, 2);
+    assert.match(missing.stderr, /ENOENT/);
   });
 });
