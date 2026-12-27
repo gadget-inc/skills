@@ -156,7 +156,7 @@ describe("authenticate.webhook", () => {
     assert.equal(await statusOf(shopify.authenticate.webhook(new Request("https://app.example.com/webhooks"))), 405);
   });
 
-  it("refreshes a token that is about to expire inside the webhook request, returns no session when the refresh token is retired, and answers 500 to any other failed refresh", async () => {
+  it("refreshes a nearly expired token, handles 401 invalid_request without a session, and throws 500 for throttling", async () => {
     await storeMovedSession({ accessToken: "shpat_old", expires: minutes(4), refreshToken: "shprt_old", refreshTokenExpires: minutes(60 * 24 * 80) });
     respond = () => ({ status: 200, body: tokenResponse });
     const context = await shopify.authenticate.webhook(webhookRequest(body));
@@ -165,7 +165,7 @@ describe("authenticate.webhook", () => {
 
     await storeMovedSession({ accessToken: "shpat_old", expires: minutes(4), refreshToken: "shprt_retired", refreshTokenExpires: minutes(60 * 24 * 80) });
     respond = () => RETIRED;
-    // version 4.0.2 answered 500 here. From 4.0.3 on, the route runs with no session
+    // The pinned library recognizes this 401 by its invalid_request code.
     const retired = await shopify.authenticate.webhook(webhookRequest(body));
     assert.equal(retired.shop, SHOP);
     assert.equal(retired.session, undefined);
@@ -173,6 +173,13 @@ describe("authenticate.webhook", () => {
 
     respond = () => ({ status: 429, body: {} });
     assert.equal(await statusOf(shopify.authenticate.webhook(webhookRequest(body))), 500);
+  });
+
+  it("throws 500 before the route can queue a verified webhook on Shopify's documented 401 invalid_grant", async () => {
+    await storeMovedSession({ accessToken: "shpat_old", expires: minutes(4), refreshToken: "shprt_retired", refreshTokenExpires: minutes(60 * 24 * 80) });
+    respond = () => ({ status: 401, body: { ...RETIRED.body, error: "invalid_grant" } });
+    assert.equal(await statusOf(shopify.authenticate.webhook(webhookRequest(body))), 500);
+    assert.equal(seen.length, 1);
   });
 });
 

@@ -219,7 +219,7 @@ Select **Uploaded files attached to records** in a ZIP or S3 export, and keep `i
 
 ## Shopify models
 
-Export every field of orders and related models unless you've verified that each installation has `read_all_orders` with `read_orders` or `write_orders`. A scope in a TOML file only describes what the app requests. Check [granted scopes](https://shopify.dev/docs/api/usage/access-scopes#checking-granted-access-scopes) with `currentAppInstallation.accessScopes`. Without historical access, Shopify returns only the last 60 days of orders. Load older records from Gadget and keep them out of the recent-order delete sweep.
+Export every field of orders and related models unless you've verified that each installation has `read_all_orders` with `read_orders` or `write_orders`. A scope in a TOML file only describes what the app requests. Check [granted scopes](https://shopify.dev/docs/api/usage/access-scopes#checking-granted-access-scopes) with `currentAppInstallation.accessScopes`. Without historical access, Shopify returns only the last 60 days of orders. Include shipping lines and duties, payment terms and schedules, exchange line items, requested order edits and their line items. Load older records from Gadget and keep them out of the recent-order delete sweep.
 
 For data you can [backfill from Shopify](shopify-sync.md), export only `id` and the fields your app added, such as a `reviewed` flag on `shopifyOrder`. Join them back on the Shopify ID after the backfill. Read metafields with the resource if you rely on the backfill to restore them. The inventory script lists both kinds.
 

@@ -47,6 +47,23 @@ describe("inventory.ts reads the Shopify fields of a model", () => {
     assert.doesNotMatch(stdout, /undefined/);
   });
 
+  it("keeps order history for models synced through an order, its line items, returns or edits", () => {
+    const children = [
+      "shopifyDuty", "shopifyExchangeLineItem", "shopifyPaymentSchedule", "shopifyPaymentTerms",
+      "shopifyRequestedOrderEdit", "shopifyRequestedOrderEditLineItem", "shopifyShippingLine",
+    ];
+    const independent = ["shopifyFulfillmentService", "shopifyPaymentsAccount", "shopifyDraftOrderLineItem"];
+    const files: Record<string, string> = {};
+    for (const model of [...children, ...independent]) {
+      files[`api/models/${model}/schema.gadget.ts`] =
+        `export const schema = { type: "gadget/model-schema/v1", fields: {}, shopify: { fields: ["shop"] } };`;
+    }
+    const { stdout } = inventory(files);
+    const row = (model: string) => stdout.split("\n").find((line) => line.startsWith("| `" + model + "` |")) ?? "";
+    for (const model of children) assert.match(row(model), /export every field.*read_all_orders/, model);
+    for (const model of independent) assert.match(row(model), /backfill .*nothing to export/, model);
+  });
+
   it("drops a folder in parentheses from the model's name", () => {
     const { stdout } = inventory({ "api/models/(billing)/invoice/schema.gadget.ts": `export const schema = { type: "gadget/model-schema/v1", fields: { number: { type: "string" } } };` });
     assert.match(stdout, /\| `invoice` \| `invoice` \| custom \|/);

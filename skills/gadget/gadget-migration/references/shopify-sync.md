@@ -28,6 +28,7 @@ const ORDERS_QUERY = `{
     edges {
       node {
         id
+        createdAt
         updatedAt
         totalPriceSet { shopMoney { amount } }
         displayFinancialStatus
@@ -49,7 +50,7 @@ Subscribe to the `bulk_operations/finish` topic to hear when it ends, then read 
 Each line of the file is one node. Nested nodes come on their own lines after their parent, with a `__parentId`:
 
 ```jsonl
-{"id":"gid://shopify/Order/5123456789","updatedAt":"2026-11-08T10:00:05Z","displayFinancialStatus":"PAID"}
+{"id":"gid://shopify/Order/5123456789","createdAt":"2026-11-07T09:00:00Z","updatedAt":"2026-11-08T10:00:05Z","displayFinancialStatus":"PAID","totalPriceSet":{"shopMoney":{"amount":"12.50"}}}
 {"id":"gid://shopify/LineItem/111","quantity":2,"sku":"TEE-M","__parentId":"gid://shopify/Order/5123456789"}
 ```
 
@@ -67,7 +68,7 @@ for await (const line of lines) {
   const node = JSON.parse(line);
   const id = BigInt(node.id.split("/").pop());
   if (node.__parentId) await upsertLineItem(shopId, BigInt(node.__parentId.split("/").pop()), id, node);
-  else await upsertOrder(shopId, id, orderFromGraphql(node));
+  else await handleOrderUpdated(shopId, orderFromGraphql(node), { source: "backfill" });
 }
 ```
 
@@ -77,6 +78,7 @@ for await (const line of lines) {
 // in app/shopify/orderFromGraphql.server.ts
 type OrderNode = {
   id: string;
+  createdAt: string;
   updatedAt: string;
   displayFinancialStatus: string | null;
   totalPriceSet: { shopMoney: { amount: string } };
@@ -86,6 +88,7 @@ type OrderNode = {
 export function orderFromGraphql(node: OrderNode) {
   return {
     id: node.id.split("/").pop()!, // gid://shopify/Order/5123456789
+    created_at: node.createdAt,
     updated_at: node.updatedAt,
     total_price: node.totalPriceSet.shopMoney.amount,
     financial_status: node.displayFinancialStatus?.toLowerCase() ?? null, // PARTIALLY_PAID is partially_paid in a webhook
@@ -110,7 +113,7 @@ Once a day, ask each store for records updated since the last successful run, wi
 const RECONCILE_ORDERS = `#graphql
   query ReconcileOrders($query: String!, $after: String) {
     orders(first: 250, after: $after, query: $query, sortKey: UPDATED_AT) {
-      nodes { id updatedAt displayFinancialStatus totalPriceSet { shopMoney { amount } } }
+      nodes { id createdAt updatedAt displayFinancialStatus totalPriceSet { shopMoney { amount } } }
       pageInfo { hasNextPage endCursor }
     }
   }`;
@@ -193,6 +196,8 @@ export async function deleteMissing(
 ```
 
 `not exists` over `unnest` lets Postgres hash the list, so one statement handles a large store. `maxDeletes` rolls the delete back when it would remove more rows than you expect, because a list that left records out, such as one from a query with a filter you didn't mean or a bulk operation that stopped early, otherwise deletes them. Shopify's docs list `status` (`open`, `closed`, `cancelled`) as an optional filter on the GraphQL `orders` query and give no default, unlike the REST endpoint, which returns open orders unless asked; before the first sweep, compare the list's count with the store's order count on a development store. In a local test, a table of 1,000,000 orders and a list of 999,000 ids took 0.6 seconds and deleted the 1,000 missing rows.
+
+Use Shopify's creation time for the order window. Both the backfill and reconciliation select `createdAt`, and the webhook carries `created_at`. The [order upserts](shopify-webhooks.md#ignore-stale-payloads) save that value in `shopify_created_at`. If older imports left this column empty, backfill it before sweeping. The time your app inserted an order can be much later than Shopify's creation time. The window check preserves rows with unknown creation times.
 
 The list is a bulk query with only `id`. This example is for orders:
 

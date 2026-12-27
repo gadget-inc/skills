@@ -11,7 +11,7 @@ before(async () => {
   if (skip) return;
   ({ admin } = await scratchDatabase("gadget_migration_webhooks_test"));
   await admin.query(`
-    create table shopify_order (id bigint primary key, shop_id bigint not null, total_price numeric, financial_status text, shopify_updated_at timestamptz);
+    create table shopify_order (id bigint primary key, shop_id bigint not null, total_price numeric, financial_status text, shopify_updated_at timestamptz, shopify_created_at timestamptz);
     create table shopify_order_line_item (id bigint primary key, order_id bigint not null references shopify_order (id) on delete cascade);
   `);
   await admin.query(sql("shopify-webhooks.md", "db/migrations/processed_webhook.sql"));
@@ -25,7 +25,8 @@ after(async () => {
 describe("shopify-webhooks.md", { skip }, () => {
   const webhookUpsert = () => sql("shopify-webhooks.md", "app/sql/upsert_order_from_webhook.sql");
   const reconcileUpsert = () => sql("shopify-webhooks.md", "app/sql/upsert_order_from_reconciliation.sql");
-  const write = async (statement: string, values: unknown[]) => (await admin.query(statement, values)).rowCount;
+  const write = async (statement: string, values: unknown[]) =>
+    (await admin.query(statement, [...values, "2026-11-07T09:00:00Z"])).rowCount;
   const stored = async (id: number) => (await admin.query("select total_price::text, financial_status from shopify_order where id = $1", [id])).rows[0];
 
   it("ignores older and equal payloads and applies newer ones", async () => {
@@ -84,11 +85,12 @@ describe("shopify-webhooks.md", { skip }, () => {
   });
 
   describe("the changed-field block, in a webhook job the queue retries", () => {
-    // The block runs as a function body with these names in scope, inside the job's transaction.
-    // `jobs` is the app's queue client, whose adds run after the commit, where the skill says to queue.
+    // Run the same handler and SQL the guide uses for all three sources.
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-    const changedField = () =>
-      new AsyncFunction("client", "orderId", "values", "payload", "upsertOrderFromWebhook", "jobs", blocks("shopify-webhooks.md", "app/jobs/handleOrderUpdated.server.ts")[0]);
+    const changedField = new AsyncFunction(
+      "client", "shopId", "payload", "source", "upsertOrderFromWebhook", "upsertOrderFromReconciliation",
+      blocks("shopify-webhooks.md", "app/jobs/handleOrderUpdated.server.ts")[0]
+    );
     let drainOutbox: Function;
 
     // Stands in for the queue. Like BullMQ given a jobId, it drops a job whose id it already has.
@@ -103,15 +105,13 @@ describe("shopify-webhooks.md", { skip }, () => {
       if (!queued.some((job) => job.id === jobId)) queued.push({ id: jobId, name, data });
     };
 
-    type Payload = { id: number; total_price: string; financial_status: string; updated_at: string };
-    const attempt = async (payload: Payload) => {
-      const afterCommit: (() => Promise<unknown>)[] = [];
-      const jobs = { add: async (...args: [string, any, { jobId: string }]) => void afterCommit.push(() => add(...args)) };
+    type Payload = { id: number | string; total_price: string; financial_status: string | null; updated_at: string; created_at?: string };
+    type Source = "webhook" | "reconciliation" | "backfill";
+    const handleOrderUpdated = async (shopId: number, payload: Payload, { source }: { source: Source }) => {
       const client = await admin.connect();
       try {
         await client.query("begin");
-        const values = [payload.id, 1, payload.total_price, payload.financial_status, payload.updated_at];
-        await changedField()(client, payload.id, values, payload, webhookUpsert(), jobs);
+        await changedField(client, shopId, payload, source, webhookUpsert(), reconcileUpsert());
         await client.query("commit");
       } catch (error) {
         await client.query("rollback");
@@ -119,13 +119,12 @@ describe("shopify-webhooks.md", { skip }, () => {
       } finally {
         client.release();
       }
-      for (const run of afterCommit) await run();
     };
     // the webhook queue's 10 attempts
     const processWebhook = async (payload: Payload) => {
       for (let tries = 1; ; tries++) {
         try {
-          return await attempt(payload);
+          return await handleOrderUpdated(1, payload, { source: "webhook" });
         } catch (error) {
           if (tries === 10) throw error;
         }
@@ -143,6 +142,71 @@ describe("shopify-webhooks.md", { skip }, () => {
       queued = [];
       down = 0;
       await admin.query("truncate outbox");
+    });
+
+    it("repairs a same-second payment through the reconciliation loop and queues the job once", async () => {
+      const { orderFromGraphql } = await importBlock(sql("shopify-sync.md", "app/shopify/orderFromGraphql.server.ts"));
+      const loop = sql("shopify-sync.md", "app/jobs/reconcile.server.ts");
+      const { reconcile } = await importBlock(`
+        export async function reconcile(admin, shopId, lastRunAt, handleOrderUpdated, orderFromGraphql) {
+          ${loop}
+        }
+      `);
+      const updatedAt = "2026-11-08T10:05:00Z";
+      const createdAt = "2026-11-07T09:00:00Z";
+      const pending = { id: 23, total_price: "15.00", financial_status: "pending", updated_at: updatedAt };
+      await processWebhook(pending);
+      await processWebhook({ ...pending, financial_status: "paid" });
+      assert.equal((await stored(23)).financial_status, "pending");
+      assert.equal(await waiting(), 0);
+
+      const node = {
+        id: "gid://shopify/Order/23", createdAt, updatedAt, displayFinancialStatus: "PAID",
+        totalPriceSet: { shopMoney: { amount: pending.total_price } },
+      };
+      const shopify = {
+        graphql: async (query: string) => {
+          assert.match(query, /\bcreatedAt\b/);
+          return Response.json({ data: { orders: { nodes: [node], pageInfo: { hasNextPage: false } } } });
+        },
+      };
+      for (let run = 0; run < 2; run++) {
+        await reconcile(shopify, 1, new Date(updatedAt), handleOrderUpdated, orderFromGraphql);
+      }
+      assert.equal((await stored(23)).financial_status, "paid");
+      assert.equal(await waiting(), 1);
+      await tick();
+      assert.deepEqual(queued.map(({ name, data }) => ({ name, data })), [{ name: "orderPaid", data: { shopId: "1", orderId: "23" } }]);
+    });
+
+    it("carries Shopify creation times through the order writes into the 59-day delete sweep", async () => {
+      const { orderFromGraphql } = await importBlock(sql("shopify-sync.md", "app/shopify/orderFromGraphql.server.ts"));
+      const { deleteMissing } = await importBlock(sql("shopify-sync.md", "app/jobs/deleteMissing.server.ts"));
+      assert.match(sql("shopify-sync.md", "app/jobs/backfill.server.ts"), /\bcreatedAt\b/);
+      const updatedAt = "2026-12-18T10:00:00Z";
+      const createdAt = "2026-12-17T09:00:00Z";
+      const order = (id: number, created: string) => orderFromGraphql({
+        id: `gid://shopify/Order/${id}`, createdAt: created, updatedAt, displayFinancialStatus: "PAID",
+        totalPriceSet: { shopMoney: { amount: "12.50" } },
+      });
+      await handleOrderUpdated(2, order(24, createdAt), { source: "backfill" });
+      await handleOrderUpdated(2, order(25, "2026-01-01T00:00:00Z"), { source: "backfill" });
+      assert.equal(await waiting(), 0); // the merchant already handled those payments
+      const webhook = { id: 26, total_price: "7.00", financial_status: "pending", updated_at: updatedAt };
+      await handleOrderUpdated(2, { ...webhook, created_at: createdAt }, { source: "webhook" });
+      await handleOrderUpdated(2, { ...webhook, updated_at: "2026-12-19T00:00:00Z" }, { source: "webhook" });
+      await handleOrderUpdated(2, { ...webhook, id: 27 }, { source: "webhook" });
+      await handleOrderUpdated(2, { ...webhook, id: 28 }, { source: "webhook" });
+      // An equal-time reconciliation fills a missing creation time without a payment change.
+      await handleOrderUpdated(2, { ...webhook, id: 28, created_at: createdAt }, { source: "reconciliation" });
+      const listStartedAt = new Date("2026-12-20T00:00:00Z");
+      const deleted = await deleteMissing(admin, {
+        shopId: 2n, table: "shopify_order", currentIds: new Set(), listStartedAt,
+        createdSince: new Date(listStartedAt.getTime() - 59 * 86400_000),
+      });
+      assert.deepEqual(deleted.map(Number).sort(), [24, 26, 28]);
+      const kept = await admin.query("select id::int from shopify_order where shop_id = 2 order by id");
+      assert.deepEqual(kept.rows, [{ id: 25 }, { id: 27 }]); // old and unknown dates stay
     });
 
     it("still queues the job when the write changes the field and the queue fails once after the commit", async () => {

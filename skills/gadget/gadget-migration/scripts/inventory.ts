@@ -203,8 +203,17 @@ for (const file of tomlFiles) {
 // Google's scopes are in the same file, and none of them look like read_products
 const settingsScopes = [...settings.matchAll(/\bscopes\s*:\s*\[([^\]]*)\]/g)].map((match) => strings(match[1])).filter((scopes) => scopes.some((scope) => /^(read|write|unauthenticated|customer)_/.test(scope)));
 // Config files describe requested scopes. Only each store's installation can confirm its grants.
-// Shopify models whose records hang off an order: a backfill without read_all_orders misses the older ones
+// Include children synced through orders even when their names don't start with the parent's name.
 const ORDER_MODEL = /^shopify(Order|Fulfillment(?!Service)|Refund|Return|Reverse)/;
+const ORDER_CHILDREN = new Set([
+  "shopifyDuty",
+  "shopifyExchangeLineItem",
+  "shopifyPaymentSchedule",
+  "shopifyPaymentTerms",
+  "shopifyRequestedOrderEdit",
+  "shopifyRequestedOrderEditLineItem",
+  "shopifyShippingLine",
+]);
 
 say(`## App settings`);
 say();
@@ -328,7 +337,7 @@ for (const file of schemaFiles) {
   const isSession = baseName === "session";
   const isGadgetManaged = fromConnection && baseName in GADGET_MANAGED;
   if (fromConnection) shopifyModels.add(folder);
-  const exportOrders = fromConnection && ORDER_MODEL.test(baseName);
+  const exportOrders = fromConnection && (ORDER_MODEL.test(baseName) || ORDER_CHILDREN.has(baseName));
   const counts = new Map<string, number>();
   const toExport: string[] = [];
   const metafields: string[] = [];

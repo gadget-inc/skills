@@ -42,12 +42,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
 `webhookQueue` is a BullMQ queue named `webhooks`, exported from `app/queues.server.ts` ([platforms/common.md](platforms/common.md#run-a-bullmq-worker-that-drains-on-deploy) has that file and the worker's). Its Redis connection needs `enableOfflineQueue: false` and `maxRetriesPerRequest: 1`, so `add` fails at once while Redis is down, the route answers 500, and Shopify sends the webhook again. With the worker's `maxRetriesPerRequest: null`, the route waits for Redis past the 5 seconds. The worker calls `handleWebhook(job.data)`, one function that picks the work by `topic`. The template spells the topic `ORDERS_UPDATED`, and Shopify's `X-Shopify-Topic` header spells it `orders/updated`.
 
-`authenticate.webhook` does one more thing: it loads the store's offline session and, when the access token has less than 5 minutes left, refreshes it before returning. That refresh can fail although the HMAC was valid, and the route sees one of two things:
+`authenticate.webhook` can refresh a nearly expired access token before the route reaches `webhookQueue.add`. Test both outcomes with your installed library. With `@shopify/shopify-app-react-router` 4.0.8, a valid webhook can take either path.
 
-- **`admin` and `session` are undefined.** `@shopify/shopify-app-react-router` 4.0.3 and later returns this when Shopify answers `401` with `invalid_request`, which is a dead refresh token. A route that skips its work when `admin` is missing and answers 200 loses the webhook, because Shopify doesn't resend it. Queue the job first, as above, and let the job deal with the missing token.
-- **A 500.** Every other failed refresh gives this, such as a `429` or a timeout, and so does a dead token on 4.0.2 and earlier. Shopify's docs now show `invalid_grant` for a dead token, which 4.0.8 doesn't recognize, so a store whose token was retired during the move can still get a 500 for every webhook. Shopify drops each one after 8 retries.
+- **The handler receives a verified delivery without `admin` or `session`.** This happens when the store has no session or the refresh returns `401 invalid_request`. Queue the delivery and restore access before the worker calls Shopify.
+- **The library throws an HTTP 500 response before queueing.** This happens on a refresh with [Shopify's documented `401 invalid_grant`](https://shopify.dev/docs/apps/build/authentication-authorization/implement-token-exchange#refresh-an-expiring-offline-token), or a transient failure such as a `429`. A retired refresh token needs fresh authorization. Let Shopify retry failed deliveries and reconcile missed changes.
 
-Your reconciliation recovers what was dropped. If webhook intake must not depend on token state, verify with `verifyWebhook` in that route instead.
+If intake needs to work independently of token refresh, verify the HMAC over the raw body with `verifyWebhook` before queueing.
 
 Without the template, verify with `verifyWebhook` from [shopify-signatures.md](shopify-signatures.md) and read `X-Shopify-Webhook-Id`, `X-Shopify-Topic`, and `X-Shopify-Shop-Domain` from the headers.
 
@@ -119,16 +119,17 @@ await withShop(pool, shopId, async (client) => {
 
 ## Ignore stale payloads
 
-Make the check part of the write, so two workers can't race between a read and a write:
+Make the timestamp check part of the write so two workers can't race between reading and writing. Bind Shopify's `updated_at` to `$5` and `created_at` to `$6`. Preserve the original creation time for the [order deletion window](shopify-sync.md#delete-records-shopify-deleted-before-the-switch).
 
 ```sql
 -- in app/sql/upsert_order_from_webhook.sql
-insert into shopify_order (id, shop_id, total_price, financial_status, shopify_updated_at)
-values ($1, $2, $3, $4, $5)
+insert into shopify_order (id, shop_id, total_price, financial_status, shopify_updated_at, shopify_created_at)
+values ($1, $2, $3, $4, $5, $6)
 on conflict (id) do update
   set total_price = excluded.total_price,
       financial_status = excluded.financial_status,
-      shopify_updated_at = excluded.shopify_updated_at
+      shopify_updated_at = excluded.shopify_updated_at,
+      shopify_created_at = coalesce(shopify_order.shopify_created_at, excluded.shopify_created_at)
   where shopify_order.shopify_updated_at is null
      or shopify_order.shopify_updated_at < excluded.shopify_updated_at;
 ```
@@ -139,17 +140,19 @@ When the two timestamps are equal, this keeps the stored row, which is what Gadg
 
 ```sql
 -- in app/sql/upsert_order_from_reconciliation.sql
-insert into shopify_order (id, shop_id, total_price, financial_status, shopify_updated_at)
-values ($1, $2, $3, $4, $5)
+insert into shopify_order (id, shop_id, total_price, financial_status, shopify_updated_at, shopify_created_at)
+values ($1, $2, $3, $4, $5, $6)
 on conflict (id) do update
   set total_price = excluded.total_price,
       financial_status = excluded.financial_status,
-      shopify_updated_at = excluded.shopify_updated_at
+      shopify_updated_at = excluded.shopify_updated_at,
+      shopify_created_at = coalesce(shopify_order.shopify_created_at, excluded.shopify_created_at)
   where shopify_order.shopify_updated_at is null
      or shopify_order.shopify_updated_at < excluded.shopify_updated_at
      or (shopify_order.shopify_updated_at = excluded.shopify_updated_at
-         and (shopify_order.total_price, shopify_order.financial_status)
-             is distinct from (excluded.total_price, excluded.financial_status));
+         and ((shopify_order.total_price, shopify_order.financial_status)
+                is distinct from (excluded.total_price, excluded.financial_status)
+              or (shopify_order.shopify_created_at is null and excluded.shopify_created_at is not null)));
 ```
 
 Gadget made two more exceptions. Delete webhooks always ran, since their payload has no `updated_at`. And for `orders/create` and `orders/updated` with equal timestamps but a different payment status, it read the order again from Shopify.
@@ -171,17 +174,22 @@ Handle the delete topics too, such as `orders/delete` and `products/delete`. The
 
 ## Do work only when a field you care about changed
 
-Gadget actions often checked `record.changed("financialStatus")` before doing work. Take a lock, read the old value, write, and compare, all in one transaction. This one queues the "order paid" work once, when the order becomes paid:
+Gadget actions often checked `record.changed("financialStatus")` before doing work. Take a lock, read the old value, write, and compare, all in one transaction. Use this block inside `handleOrderUpdated(shopId, payload, { source })`, in a transaction scoped to that shop. Use `"webhook"` for deliveries, `"reconciliation"` for a fresh read from Shopify and `"backfill"` for the initial import. Load the two SQL statements above as `upsertOrderFromWebhook` and `upsertOrderFromReconciliation`. Only a fresh read can repair a same-second change. A backfill writes the order without sending historical payment jobs.
 
 ```typescript
 // in app/jobs/handleOrderUpdated.server.ts
+const orderId = payload.id;
+const values = [orderId, shopId, payload.total_price, payload.financial_status, payload.updated_at, payload.created_at ?? null];
+const upsert = source === "reconciliation" ? upsertOrderFromReconciliation : upsertOrderFromWebhook;
 // orders/create and orders/updated can run at the same moment, and `for update` can't lock a row that isn't there yet
 await client.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`order:${orderId}`]);
 const before = await client.query("select financial_status from shopify_order where id = $1 for update", [orderId]);
-const written = await client.query(upsertOrderFromWebhook, values);
+const written = await client.query(upsert, values);
 const becamePaid = written.rowCount === 1 && payload.financial_status === "paid" && before.rows[0]?.financial_status !== "paid";
 // the outbox row commits with the write: a retry after the commit finds the order already paid and queues nothing
-if (becamePaid) await client.query("insert into outbox (job_name, payload) values ('orderPaid', $1)", [{ orderId: String(orderId) }]);
+if (source !== "backfill" && becamePaid) {
+  await client.query("insert into outbox (job_name, payload) values ('orderPaid', $1)", [{ shopId: String(shopId), orderId: String(orderId) }]);
+}
 ```
 
 Compare with the value you act on, not only for a change: a check for any change also fires on `pending` and `refunded`. The comparison also stops echo loops, where your app writes to Shopify, Shopify sends the change back as a webhook, and the handler writes to Shopify again.
@@ -190,7 +198,7 @@ Queue the job through the outbox in [actions-and-transactions.md](actions-and-tr
 
 If the Gadget app narrowed webhooks with `includeFields`, keep the same `include_fields` on the new subscriptions. `include_fields` narrows the payload. It doesn't stop deliveries: Shopify still sends a webhook when a field outside the list changes. The one exception is that Shopify drops a delivery whose narrowed payload is identical to another within a short window.
 
-List `updated_at`, as the guide's [Receive webhooks](https://docs.gadget.dev/guides/moving-to-another-platform#receive-webhooks) does. Without it, the upsert has no timestamp to compare, and a late delivery writes older values over newer ones. With it, every change arrives, echoes of your app's own writes included, and the field comparison above queues nothing for an echo.
+For order subscriptions with `include_fields`, request `id`, `created_at`, `updated_at`, `total_price`, `financial_status` and any other fields the handler reads. The [webhook guide](https://docs.gadget.dev/guides/moving-to-another-platform#receive-webhooks) explains why the update timestamp matters. If an existing order lacks its creation time, a fresh reconciliation can fill it in even when the update timestamp is unchanged.
 
 If the Gadget app filtered webhooks with `shopifyFilter`, keep the filter too. Shopify applies it before sending, so without it the new app receives every change for the topic. On framework 1.7 and later the filter is already the `filter` of the subscription in `shopify.app.toml`, and it moves with the file. On earlier versions, and on 1.7 and later for models with metafield fields, it is `shopifyFilter` in the action's `triggers`, and the inventory script lists each one. Gadget also applied the filter to records its reconciliation found, so put the same condition in your reconciliation's query, or it writes the records the filter kept out.
 
