@@ -1,6 +1,7 @@
 // Runs the row-level security policies in references/non-shopify-apps.md against Postgres, as a
 // role that owns no tables, the way the reference says the app must connect.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import pg from "pg";
 import { blocks, importBlock, sql } from "../coverage-snippets.ts";
@@ -8,6 +9,7 @@ import { scratchDatabase, skip } from "./db.ts";
 
 let admin: pg.Pool;
 let app: pg.Pool;
+const role = `coverage_app_${randomBytes(8).toString("hex")}`;
 const SET_USER = sql("non-shopify-apps.md", "db/queries/set_current_user.sql");
 
 // runs statements in one transaction as the given user, the way a request would
@@ -33,25 +35,30 @@ before(async () => {
   if (skip) return;
   let url: string;
   ({ admin, url } = await scratchDatabase("gadget_migration_user_tenancy_test"));
+  const password = randomBytes(24).toString("hex");
   await admin.query(`
     create table post (id bigint primary key, user_id bigint not null, body text);
     create table comment (id bigint primary key, post_id bigint not null, body text);
     insert into post values (1, 100, 'alice post'), (2, 200, 'bob post');
     insert into comment values (10, 1, 'on alice post'), (11, 2, 'on bob post');
-    drop role if exists coverage_app_user;
-    create role coverage_app_user login;
-    grant select, insert, update, delete on post, comment to coverage_app_user;
+    create role ${role} login password '${password}';
+    grant select, insert, update, delete on post, comment to ${role};
   `);
   await admin.query(sql("non-shopify-apps.md", "db/migrations/post_owner_policy.sql"));
   await admin.query(sql("non-shopify-apps.md", "db/migrations/comment_owner_policy.sql"));
   const appUrl = new URL(url);
-  appUrl.username = "coverage_app_user";
+  appUrl.username = role;
+  appUrl.password = password;
   app = new pg.Pool({ connectionString: appUrl.toString(), max: 1 }); // one connection, so leaks between requests would show
 });
 
 after(async () => {
   await app?.end();
-  await admin?.end();
+  try {
+    await admin?.query(`revoke all on post, comment from ${role}; drop role ${role};`);
+  } finally {
+    await admin?.end();
+  }
 });
 
 describe("non-shopify-apps.md row-level security", { skip }, () => {

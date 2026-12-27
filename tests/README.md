@@ -54,7 +54,7 @@ cd tests/gadget-migration/cutover
 npm test
 ```
 
-Search, live updates, computed views, user tenancy, and pgvector, from `gadget-migration/coverage-postgres`:
+Search, live updates, computed views, user tenancy, and pgvector run from `gadget-migration/coverage-postgres`. Use a disposable Postgres instance. For a server requiring password authentication, supply the superuser password in `DATABASE_URL`. The tenancy test creates a separate login with a random password and drops it after the tests.
 
 ```bash
 cd tests/gadget-migration/coverage-postgres
