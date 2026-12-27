@@ -343,8 +343,11 @@ describe("Cloudflare checks on cloudflare-d1-bad, an app on D1 only", () => {
 });
 
 describe("Cloudflare checks on cloudflare-d1-good", () => {
-  it("reports only the D1 size reminder", () => {
-    assert.deepEqual(cloudflareFindings(fixture("cloudflare-d1-good")).map((f) => `${f.severity} ${where(f)}`), ["manual cloudflare/d1-size wrangler.jsonc:8"]);
+  it("reports only the D1 size reminder and gives both limits when the account is unknown", () => {
+    const findings = cloudflareFindings(fixture("cloudflare-d1-good"));
+    assert.deepEqual(findings.map((f) => `${f.severity} ${where(f)}`), ["manual cloudflare/d1-size wrangler.jsonc:8"]);
+    assert.match(findings[0].message, /500 MB on free accounts/i);
+    assert.match(findings[0].message, /10 GB on paid accounts/i);
   });
 });
 

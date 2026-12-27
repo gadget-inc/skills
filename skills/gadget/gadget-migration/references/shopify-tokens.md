@@ -20,7 +20,12 @@ Gadget requests expiring offline tokens for apps on Shopify API version 2026-04 
 - A replaced access token keeps working until its own hour ends.
 - A refresh token that can't be used gets `401` with the description `This request requires an active refresh_token`. [Shopify's docs](https://shopify.dev/docs/apps/build/authentication-authorization/implement-token-exchange#refresh-an-expiring-offline-token) give the error code as `invalid_grant`, and Shopify's own library looks for `invalid_request`, so don't branch on the code. That is final: the app can't call Shopify for that store until the merchant opens it again, or until it gets an [application-only token](#skip-the-handoff-with-application-only-access-tokens).
 
-Shopify blocks public apps that still use non-expiring tokens from new installs, and removes them from the App Store, from 1 January 2027. Existing installs keep working.
+Public apps created on or after 1 April 2026 already require expiring offline tokens. For older public apps still using non-expiring offline tokens, [Shopify enforces two deadlines](https://shopify.dev/changelog/posts/migrate-to-expiring-offline-access-tokens-before-january-2027).
+
+- On **1 January 2027**, Shopify removes the app from the App Store and blocks new installs.
+- On **1 April 2027**, Admin API requests using those tokens return HTTP 403, including requests for existing installations.
+
+These deadlines exclude custom and merchant-created apps. Those [created on or after 1 December 2026](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens) already require expiring offline tokens.
 
 ## Why moving tokens breaks apps
 
@@ -239,7 +244,7 @@ Things to know before running it on production:
 
 - **Field names.** Apps on a Shopify API version before 2026-04 have no `refreshToken`, `accessTokenExpiresAt`, or `refreshTokenExpiresAt` fields, so every store takes the exchange branch. `grantedScopes` is an array on Gadget and a comma-separated string in the template's session.
 - **The exchange ends Gadget's access to the store.** That is the point, but on an app below 2026-04, Gadget reacts to the `401` its next sync gets by running the store's `shopifyShop` `uninstall` action. Before the switch, make that action do nothing unless its trigger is the `app/uninstalled` webhook. See [cutover.md](cutover.md).
-- **Don't copy a non-expiring token to save the exchange.** The template would use it and never upgrade it, which misses the 1 January 2027 deadline, and Gadget can invalidate it through an automatic exchange on 2026-04 or later.
+- **Don't copy a non-expiring token to save the exchange.** The template would use it without upgrading it. Public apps risk [losing API access](#how-expiring-offline-tokens-work), and Gadget can invalidate the token through an automatic exchange on 2026-04 or later.
 
 ## Skip the handoff with application-only access tokens
 

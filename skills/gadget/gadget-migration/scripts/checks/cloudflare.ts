@@ -467,7 +467,7 @@ function d1Findings(repo: Repo, db: Databases, w: Wrangler | null): Finding[] {
     }
   }
 
-  // the 10GB a database holds, for an app whose Shopify models live in D1
+  // Wrangler lists the bindings but does not tell us the account's D1 limits.
   const deps = repo.dependencies();
   if (Object.keys(deps).some((d) => d.startsWith("@shopify/shopify-app") || d === "@shopify/shopify-api")) {
     const bindings = [...new Set(db.d1.map((d) => d.binding))].join(", ");
@@ -476,8 +476,8 @@ function d1Findings(repo: Repo, db: Databases, w: Wrangler | null): Finding[] {
       severity: "manual",
       file: w?.file,
       line: db.d1[0].line,
-      message: `This Shopify app keeps its data in D1 (${bindings}). A D1 database holds at most 10GB, the highest limit Cloudflare lists, and it can't be raised: 2.4 million records at 2KB each take 4.8GB before their indexes.`,
-      fix: "Estimate each model's size from its record count in Gadget, and after loading run npx wrangler d1 info <database> --env production for the database's size. If the data nears a few gigabytes, give each store its own database or keep the largest models in Postgres through Hyperdrive. Cloudflare's D1 limits page lists your account's figure: https://developers.cloudflare.com/d1/platform/limits/",
+      message: `This Shopify app uses D1 (${bindings}). Each database holds up to 500 MB on free accounts or 10 GB on paid accounts, including indexes.`,
+      fix: "Estimate data and index size before importing. Check the result with npx wrangler d1 info <database> --env production. If you approach the limit, split stores across databases or move large models to Postgres through Hyperdrive. Check your recovery window at https://developers.cloudflare.com/d1/platform/limits/",
       docs: `${GUIDE}#use-d1`,
     });
   }
