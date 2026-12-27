@@ -202,8 +202,7 @@ for (const file of tomlFiles) {
 }
 // Google's scopes are in the same file, and none of them look like read_products
 const settingsScopes = [...settings.matchAll(/\bscopes\s*:\s*\[([^\]]*)\]/g)].map((match) => strings(match[1])).filter((scopes) => scopes.some((scope) => /^(read|write|unauthenticated|customer)_/.test(scope)));
-const tomlScopes = (toml: any): string[] => [toml?.access_scopes?.scopes ?? "", ...(toml?.access_scopes?.optional_scopes ?? [])].join(",").split(",").map((scope) => scope.trim()).filter(Boolean);
-const readsAllOrders = [...settingsScopes.flat(), ...[...tomls.values()].flatMap(tomlScopes)].includes("read_all_orders");
+// Config files describe requested scopes. Only each store's installation can confirm its grants.
 // Shopify models whose records hang off an order: a backfill without read_all_orders misses the older ones
 const ORDER_MODEL = /^shopify(Order|Fulfillment(?!Service)|Refund|Return|Reverse)/;
 
@@ -329,7 +328,7 @@ for (const file of schemaFiles) {
   const isSession = baseName === "session";
   const isGadgetManaged = fromConnection && baseName in GADGET_MANAGED;
   if (fromConnection) shopifyModels.add(folder);
-  const exportOrders = fromConnection && ORDER_MODEL.test(baseName) && !readsAllOrders;
+  const exportOrders = fromConnection && ORDER_MODEL.test(baseName);
   const counts = new Map<string, number>();
   const toExport: string[] = [];
   const metafields: string[] = [];
@@ -374,7 +373,7 @@ for (const file of schemaFiles) {
     notes = toExport.length ? `${backfill}; export only ${toExport.map((name) => `\`${name}\``).join(", ")}, with \`id\`` : `${backfill}; nothing to export`;
     if (baseName === "shopifyShop") notes += ". Its access tokens move separately (references/shopify-tokens.md)";
     if (exportOrders) {
-      notes = "export every field: without `read_all_orders`, a backfill from Shopify returns only the last 60 days of orders (references/shopify-sync.md)";
+      notes = "export every field: without `read_all_orders`, a backfill from Shopify returns only the last 60 days of orders. Check each installation’s granted scopes before reducing the export (references/shopify-sync.md)";
     }
   }
   say(`| \`${model}\` | \`${tableName(model)}\` | ${kind} | ${summary || "none"} | ${notes} |`);

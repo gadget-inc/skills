@@ -64,6 +64,16 @@ describe("app/shopify/tokens.server.ts", () => {
     assert.equal(result.refreshToken, "shprt_new");
   });
 
+  it("requires fresh authorization when the exchange recovery window has closed", async () => {
+    answer(400, { error: "invalid_subject_token" });
+    await assert.rejects(tokens.exchangeNonExpiringToken(SHOP, "shpat_retired"), tokens.ReauthorizationRequired);
+  });
+
+  it("refuses a pair without the refresh expiry", async () => {
+    answer(200, { ...tokenResponse, refresh_token_expires_in: undefined });
+    await assert.rejects(tokens.exchangeNonExpiringToken(SHOP, "shpat_forever"), /incomplete token response/);
+  });
+
   it("fails instead of saving a token that came back without a refresh token", async () => {
     answer(200, { access_token: "shpat_forever", scope: "read_orders" });
     await assert.rejects(tokens.exchangeNonExpiringToken(SHOP, "shpat_forever"), /no refresh token/);

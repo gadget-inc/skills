@@ -12,13 +12,19 @@ export class Client {
       shopifyShop: {
         async findMany(options = {}) {
           if (options.filter?.state?.inState !== "created.installed") throw new Error("expected a filter on installed stores");
-          const shops = read();
+          const { installedViaApiKey, id } = options.filter;
+          if (!installedViaApiKey?.equals || !id?.in?.length) throw new Error("expected an app and explicit shop IDs");
+          const shops = read().filter((shop) => process.env.FAKE_EXTRA_ROWS || (shop.installedViaApiKey === installedViaApiKey.equals && id.in.includes(shop.id)));
           const start = options.after ? Number(options.after) : 0;
           const end = Math.min(shops.length, start + (options.first ?? 50));
           const page = shops.slice(start, end);
           Object.defineProperty(page, "hasNextPage", { value: end < shops.length });
           Object.defineProperty(page, "endCursor", { value: String(end) });
           return page;
+        },
+        async findOne(id) {
+          const shop = read().find((shop) => shop.id === id);
+          return process.env.FAKE_ROTATE === id ? { ...shop, refreshToken: "rotated" } : shop;
         },
         async update(id, changes) {
           appendFileSync(process.env.FAKE_UPDATE_LOG, JSON.stringify({ id, changes }) + "\n");

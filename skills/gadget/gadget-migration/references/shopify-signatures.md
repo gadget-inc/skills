@@ -29,9 +29,9 @@ If the new app uses Shopify's React Router app template, the template already do
 
 Use the file in this skill for routes the template doesn't cover, or when the app runs on another framework.
 
-The file was run against `@shopify/shopify-app-react-router` 4.0.8 on the same requests. The two agree on webhooks, on Shopify's documented OAuth callback and app proxy examples, and on session tokens. They differ in three places, each on purpose. The file accepts a query value with a space the way Shopify signs it, where the library's check rejects it. The file rejects an extension token the Shopify admin issued, where the library accepts it. And the file rejects app proxy requests that could be read two ways, described below.
+The file was run against `@shopify/shopify-app-react-router` 4.0.8 on the same requests. The two agree on webhooks and on Shopify's documented OAuth callback and app proxy examples. The file adds checks beyond the low-level session token decoder, including the Admin issuer and destination checks below. The file accepts a query value with a space the way Shopify signs it, where the library's check rejects it. The file rejects an extension token the Shopify admin issued, where the library accepts it. And the file rejects app proxy requests that could be read two ways, described below.
 
-If you call the library's `api.session.decodeSessionToken` yourself, compare the stores in `iss` and `dest` too. `authenticate.admin` and `verifySessionToken` both do, and `decodeSessionToken` doesn't.
+Use an [updated Shopify library](https://community.shopify.dev/t/updated-guidance-for-id-token-handling/40510) and `authenticate.admin` for Admin requests. If you decode tokens yourself, enforce the [Admin ID token claims](https://shopify.dev/docs/apps/build/authentication-authorization/id-tokens) below. Matching hostnames alone is insufficient.
 
 Every function throws when the client secret is missing or empty, and the token functions also throw when the client ID is. Let that become a 500: it means an environment variable isn't set, not that the request is forged.
 
@@ -203,7 +203,7 @@ if (!session) return new Response(null, { status: 401 });
 // session.shop is "example.myshopify.com"; scope every query to it
 ```
 
-The function checks the signature and that `alg` is `HS256`, that `exp` is in the future and `nbf` in the past, that `aud` is your client id, and that `iss` and `dest` name the same `*.myshopify.com` store. It allows 10 seconds of clock skew, the same as Shopify's own library. Shopify documents no allowance, so change `leewaySeconds` if you want another.
+The function checks the signature and that `alg` is `HS256`, that `exp` is in the future and `nbf` in the past, that `aud` is your client id, and that `dest` is exactly `https://<shop>.myshopify.com` and `iss` is exactly that origin followed by `/admin`. It allows 10 seconds of clock skew, the same as Shopify's own library. Shopify documents no allowance, so change `leewaySeconds` if you want another.
 
 ## Checkout and customer account extension tokens
 

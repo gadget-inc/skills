@@ -30,21 +30,21 @@ Gadget gets new tokens for a store in five ways while its environment is active:
 2. When Shopify rejects a token with `401`.
 3. Once a day before its reconciliation, for every installed store that has a refresh token.
 4. When a request signed with the store's session token reaches it, from the Gadget frontend or an extension that still calls Gadget. After the switch, that includes any admin page a merchant opened before it. If any of the store's four token fields is empty, this runs a token exchange.
-5. On API version 2026-04 and later, a background job that checks every hour for stores still on a non-expiring token and exchanges each one for an expiring pair. No merchant is involved, and Shopify revokes the old token the moment the exchange succeeds.
+5. On API version 2026-04 and later, Gadget can automatically exchange non-expiring tokens for eligible connections. The rollout flag, environment and migration status affect when this runs. A completed sweep has a one-day cooldown. Shopify revokes the old token as soon as the exchange succeeds.
 
 Clearing Gadget's refresh token stops the first three. Only routing every request away from Gadget stops the fourth. The fifth only touches stores with a non-expiring token, and clearing a refresh token does nothing for those, because they have none.
 
 Here is what skipping the routing does: the new app saves a store's tokens at 10:00. At 10:20 the merchant uses an admin extension that still calls Gadget, and Gadget runs a token exchange, retiring the new app's refresh token. The new app's access token works until 11:00, its refresh at 10:55 fails with the final `401`, and from 11:00 it can't call Shopify for that store.
 
-Here is what copying a non-expiring token does on 2026-04 or later: the new app saves the token at 10:00. Within the hour Gadget's background job exchanges the same token, Shopify revokes it, and the new app's copy stops working with no refresh token to recover with. So the new app exchanges a non-expiring token itself instead of copying it.
+A copied non-expiring token can stop working without warning if Gadget exchanges it. The new app then has no refresh token to recover with. Exchange it at handoff instead of copying it.
 
 ## The handoff, in order
 
 1. Release extensions that point at the new app, and switch webhooks and app URLs with `shopify app deploy` ([cutover.md](cutover.md)). New page loads go to the new app after this, but an admin page a merchant opened before the switch still runs Gadget's frontend and sends session tokens to Gadget until it reloads. Wait until those requests stop appearing in Gadget's logs before step 4.
 2. Let Gadget's background actions that call Shopify finish. Once a store's tokens move, Gadget's access token for it works for at most 1 more hour.
-3. For each store, skip it if the new app already has an offline session. A merchant who opened the new app after the switch gave it fresh tokens through token exchange, and those retired Gadget's.
-4. Read the store's tokens from Gadget's Internal API.
-5. If the store has a refresh token, save both tokens in the new app, then clear `refreshToken` on Gadget's `shopifyShop` record. If Gadget refreshed between your read and your clear, the pair you saved still works, because Gadget never used its newer refresh token.
+3. Choose one Shopify app and the installed stores whose traffic has switched. Use separate session storage for each client ID. The template keys offline sessions by shop domain alone.
+4. Read each store's current credentials from Gadget's Internal API and check `installedViaApiKey` against the Shopify client ID. If a merchant visit already created a session, verify it before proceeding. Leave conflicting sessions and source tokens untouched until you establish which pair is current.
+5. If the store has a refresh token, save both tokens and their expiry times in the new app. Read the session back and recheck Gadget's current pair before clearing `refreshToken` on that store's `shopifyShop` record. Pause refresh jobs during the handoff. The read and clear are separate operations.
 6. If the store has a non-expiring token, exchange it for an expiring pair and save that. The exchange revokes Gadget's copy at once. On apps below API version 2026-04, set Gadget's off switch first ([cutover.md](cutover.md) steps 4 and 7), because Gadget's next sync runs the store's `uninstall` action when it finds the token revoked.
 7. From then on, the new app refreshes every store before its refresh token expires, including quiet stores.
 
@@ -69,14 +69,18 @@ async function requestTokens(shop: string, grant: Record<string, string>) {
   });
   if (!response.ok) {
     // the app's id or secret is wrong, which says nothing about this store's token
-    if ((await response.text()).includes("invalid_client")) throw new InvalidClient("Shopify rejected SHOPIFY_API_KEY or SHOPIFY_API_SECRET");
+    const detail = await response.text();
+    if (detail.includes("invalid_client")) throw new InvalidClient("Shopify rejected SHOPIFY_API_KEY or SHOPIFY_API_SECRET");
     // final: only the merchant opening the app, or an application-only token, gets the store back
-    if (response.status === 401) throw new ReauthorizationRequired(shop);
+    if (response.status === 401 || detail.includes("invalid_subject_token")) throw new ReauthorizationRequired(shop);
     // 429 and 5xx are safe to retry with the same token. 400 and 403 fail the same way every time
     throw new Error(`token request for ${shop} failed with ${response.status}`);
   }
   const body = (await response.json()) as { access_token: string; scope: string; expires_in: number; refresh_token: string; refresh_token_expires_in: number };
-  if (!body.refresh_token || !body.expires_in) throw new Error(`token response for ${shop} has no refresh token`);
+  if (!body.refresh_token) throw new Error(`token response for ${shop} has no refresh token`);
+  if (!body.access_token || !(body.expires_in > 0) || !(body.refresh_token_expires_in > 0)) {
+    throw new Error(`incomplete token response for ${shop}`);
+  }
   return {
     accessToken: body.access_token,
     scope: body.scope,
@@ -91,7 +95,7 @@ export function refreshOfflineToken(shop: string, refreshToken: string) {
 }
 
 // Shopify revokes the non-expiring token when this succeeds. If the response is lost, the same
-// request with the same token returns the same pair for 7 days, until the pair is first refreshed.
+// request can recover the pair for up to 7 days, until a refresh or a later acquisition retires it.
 export function exchangeNonExpiringToken(shop: string, nonExpiringToken: string) {
   return requestTokens(shop, {
     grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
@@ -105,7 +109,9 @@ export function exchangeNonExpiringToken(shop: string, nonExpiringToken: string)
 
 `invalid_client` is OAuth's error for wrong app credentials, and it can come with a `400` or a `401`. Gadget checks for it before it treats a `401` as a dead token, and so should you, or one wrong secret marks every store as needing its merchant. Shopify's docs don't say what a wrong secret returns, and this check wasn't run against Shopify.
 
-This script does steps 3 to 6 for an app on Shopify's React Router template, which stores sessions with Prisma. It needs a Gadget API key with **Access control** turned off, created in the production environment, the app's generated client package, and the Shopify app's client id and secret:
+This script does steps 3 to 6 for an app on Shopify's React Router template, which stores sessions with Prisma. It needs a Gadget API key with **Access control** turned off, created in the production environment, the app's generated client package, and the Shopify app's client ID and secret.
+
+Set `SHOPIFY_API_KEY` and `SHOPIFY_API_SECRET` for one app and point Prisma at that app's session database. Set `MOVE_SHOP_IDS` to a comma-separated list of Gadget shop IDs for this batch, for example `MOVE_SHOP_IDS=123,456`. Start with a single development store and adjust the Gadget environment and API key for the rehearsal. Run the script from the new host with `npx tsx scripts/move-shopify-tokens.ts`. The script requires a list even if you're moving every store.
 
 ```typescript
 // in scripts/move-shopify-tokens.ts
@@ -113,83 +119,120 @@ import { Client } from "@gadget-client/my-app";
 import { PrismaClient } from "@prisma/client";
 import { exchangeNonExpiringToken, InvalidClient, ReauthorizationRequired } from "../app/shopify/tokens.server";
 
-const gadget = new Client({ environment: "Production", authenticationMode: { apiKey: process.env.GADGET_EXPORT_API_KEY! } });
+const clientId = process.env.SHOPIFY_API_KEY;
+const ids = (process.env.MOVE_SHOP_IDS ?? "").split(",").map((id) => id.trim());
+if (!clientId || !process.env.SHOPIFY_API_SECRET || !process.env.GADGET_EXPORT_API_KEY || ids.some((id) => !id)) {
+  throw new Error("Set the Shopify credentials, GADGET_EXPORT_API_KEY and MOVE_SHOP_IDS for this batch");
+}
+const gadget = new Client({ environment: "Production", authenticationMode: { apiKey: process.env.GADGET_EXPORT_API_KEY } });
 const prisma = new PrismaClient();
 
-const needMerchant: string[] = []; // Shopify refused the store's token for good
-const tryAgain: string[] = []; // the token request failed some other way
+const pending = new Set(ids);
+const needMerchant: string[] = [];
+const tryAgain: string[] = [];
+const filter = { state: { inState: "created.installed" as const }, installedViaApiKey: { equals: clientId }, id: { in: ids } };
 
 let cursor: string | undefined;
 do {
-  const shops = await gadget.internal.shopifyShop.findMany({ first: 50, after: cursor, filter: { state: { inState: "created.installed" } } });
+  const shops = await gadget.internal.shopifyShop.findMany({ first: 50, after: cursor, filter });
   for (const shop of shops) {
+    if (shop.installedViaApiKey !== clientId || !pending.delete(String(shop.id))) continue;
     const domain = shop.myshopifyDomain;
-    const sessionId = `offline_${domain}`; // the template's offline session id
-    if (await prisma.session.findUnique({ where: { id: sessionId } })) {
-      // a merchant visit or an earlier run that stopped early saved tokens here, so Gadget must not refresh again
-      if (shop.refreshToken) await gadget.internal.shopifyShop.update(shop.id, { refreshToken: null });
-      console.log(`skip ${domain}: the new app already has a session`);
-      continue;
+    const sessionId = `offline_${domain}`;
+    const where = { id: sessionId };
+    const existing = await prisma.session.findUnique({ where });
+    if (!existing) {
+      let tokens;
+      if (shop.refreshToken) {
+        if (!shop.accessToken || !shop.accessTokenExpiresAt || !shop.refreshTokenExpiresAt || !(new Date(shop.refreshTokenExpiresAt).getTime() > Date.now())) {
+          console.error(`Check the source token and expiry times for ${domain}`);
+          tryAgain.push(domain);
+          continue;
+        }
+        tokens = { accessToken: shop.accessToken, expiresAt: shop.accessTokenExpiresAt, refreshToken: shop.refreshToken, refreshTokenExpiresAt: shop.refreshTokenExpiresAt };
+      } else if (shop.accessTokenExpiresAt) {
+        console.log(`skip ${domain}: Shopify already rejected its refresh token, so it needs the merchant to open the app`);
+        needMerchant.push(domain);
+        continue;
+      } else {
+        try {
+          tokens = await exchangeNonExpiringToken(domain, shop.accessToken);
+        } catch (error) {
+          if (error instanceof InvalidClient) throw error; // every store would fail the same way: fix the secret and run it again
+          // one store's refusal must not end the run, or every later run stops at the same store.
+          // These errors name only the store and the status, so they are safe to print
+          (error instanceof ReauthorizationRequired ? needMerchant : tryAgain).push(domain);
+          console.error(`failed ${domain}: ${error instanceof ReauthorizationRequired ? "Shopify requires reauthorization" : (error as Error).message}`);
+          continue;
+        }
+      }
+
+      await prisma.session.create({
+        data: {
+          id: sessionId,
+          shop: domain,
+          state: "",
+          isOnline: false,
+          scope: shop.grantedScopes?.join(",") ?? null,
+          accessToken: tokens.accessToken,
+          expires: tokens.expiresAt,
+          refreshToken: tokens.refreshToken,
+          refreshTokenExpires: tokens.refreshTokenExpiresAt,
+        },
+      });
     }
 
-    let tokens;
-    if (shop.refreshToken) {
-      tokens = { accessToken: shop.accessToken, expiresAt: shop.accessTokenExpiresAt, refreshToken: shop.refreshToken, refreshTokenExpiresAt: shop.refreshTokenExpiresAt };
-    } else if (shop.accessTokenExpiresAt) {
-      console.log(`skip ${domain}: Shopify already rejected its refresh token, so it needs the merchant to open the app`);
-      needMerchant.push(domain);
+    // A retry can arrive after saving the session but before clearing Gadget's copy.
+    const saved = existing ?? (await prisma.session.findUnique({ where }));
+    if (!saved || saved.shop !== domain || saved.isOnline !== false || !saved.accessToken || !saved.expires ||
+        !saved.refreshToken || !saved.refreshTokenExpires || !(new Date(saved.refreshTokenExpires).getTime() > Date.now())) {
+      console.error(`Check the offline session for ${domain}`);
+      tryAgain.push(domain);
       continue;
-    } else {
-      try {
-        tokens = await exchangeNonExpiringToken(domain, shop.accessToken);
-      } catch (error) {
-        if (error instanceof InvalidClient) throw error; // every store would fail the same way: fix the secret and run it again
-        // one store's refusal must not end the run, or every later run stops at the same store.
-        // These errors name only the store and the status, so they are safe to print
-        (error instanceof ReauthorizationRequired ? needMerchant : tryAgain).push(domain);
-        console.error(`failed ${domain}: ${error instanceof ReauthorizationRequired ? "Shopify answered 401" : (error as Error).message}`);
+    }
+    if (shop.refreshToken) {
+      const current = await gadget.internal.shopifyShop.findOne(shop.id);
+      if (current.installedViaApiKey !== clientId || current.myshopifyDomain !== domain ||
+          saved.accessToken !== current.accessToken || saved.refreshToken !== current.refreshToken ||
+          !current.accessTokenExpiresAt || !current.refreshTokenExpiresAt ||
+          new Date(saved.expires).getTime() !== new Date(current.accessTokenExpiresAt).getTime() ||
+          new Date(saved.refreshTokenExpires).getTime() !== new Date(current.refreshTokenExpiresAt).getTime()) {
+        console.error(`Conflicting session for ${domain}. Verify which pair is current before continuing.`);
+        tryAgain.push(domain);
         continue;
       }
+      await gadget.internal.shopifyShop.update(shop.id, { refreshToken: null });
     }
-
-    await prisma.session.create({
-      data: {
-        id: sessionId,
-        shop: domain,
-        state: "",
-        isOnline: false,
-        scope: shop.grantedScopes?.join(",") ?? null,
-        accessToken: tokens.accessToken,
-        expires: tokens.expiresAt,
-        refreshToken: tokens.refreshToken,
-        refreshTokenExpires: tokens.refreshTokenExpiresAt,
-      },
-    });
-    if (shop.refreshToken) await gadget.internal.shopifyShop.update(shop.id, { refreshToken: null });
-    console.log(`moved ${domain}`);
+    console.log(existing ? `skip ${domain}: the new app already has a session` : `moved ${domain}`);
   }
   cursor = shops.hasNextPage ? shops.endCursor : undefined;
 } while (cursor);
 
+if (pending.size) {
+  console.error(`Check installation status and client ID for shop IDs: ${[...pending].join(", ")}`);
+  process.exitCode = 1;
+}
 if (needMerchant.length) console.log(`${needMerchant.length} stores need their merchant to open the app: ${needMerchant.join(", ")}`);
 if (tryAgain.length) {
-  // 429 and 5xx pass on a later run. 400 and 403 fail the same way every time, so read the lines above
+  // Resolve session conflicts before retrying. For 429 and 5xx, back off before the next attempt.
   console.log(`${tryAgain.length} stores failed with another error: ${tryAgain.join(", ")}`);
   process.exitCode = 1;
 }
 ```
 
-Run it on a development store first. Then, from the new host, run one Admin API query for that store through `unauthenticated.admin(shop)`. Run that check from the host and not from your laptop: Shopify's IP allowlist applies to Admin API requests, though not to the token requests the script makes. If the script stops partway, run it again. Stores it finished are skipped, and a repeated exchange returns the same pair.
+From the new host, run one Admin API query for the development store through `unauthenticated.admin(shop)` and confirm the next refresh succeeds. Shopify's IP allowlist applies to the Admin API calls. Resolve every flagged store before enabling its jobs.
+
+If you lose an exchange response, [retry the same request](https://shopify.dev/docs/apps/build/authentication-authorization/migrate-to-expiring-offline-access-tokens#recover-a-lost-migration-response) with the original token within seven days. Recovery ends when the pair is refreshed or a later acquisition retires it. Save the returned expiry times. If Shopify returns `invalid_subject_token`, acquire fresh authorization.
 
 Some stores can't be moved by any run. Gadget can list a store as installed after Shopify stopped accepting its token, such as a store that uninstalled the app while its webhook was lost. Shopify refuses the exchange for those. The script records each one, goes on to the next store, and prints the list at the end. A store on that list gets tokens again when its merchant opens the new app, and until then `unauthenticated.admin` has no session for it, so skip it in background jobs. Without the catch, the first such store ends the run, it never gets a session, and every later run stops at the same store with the ones after it never reached.
 
-A run can also die between saving a store's session and clearing Gadget's refresh token. The next run finds the session and skips the store, so the skip clears Gadget's copy as well. Otherwise both apps keep refreshing that store.
+If a run stops after saving the session, rerun the same batch. The script clears Gadget's copy only when the session still matches. If a merchant visit created a different session, stop refresh jobs and verify the new session through its next refresh before retiring the old copy. If a late exchange in Gadget won, follow the repair steps above. Never clear either copy solely because a session row exists.
 
 Things to know before running it on production:
 
 - **Field names.** Apps on a Shopify API version before 2026-04 have no `refreshToken`, `accessTokenExpiresAt`, or `refreshTokenExpiresAt` fields, so every store takes the exchange branch. `grantedScopes` is an array on Gadget and a comma-separated string in the template's session.
 - **The exchange ends Gadget's access to the store.** That is the point, but on an app below 2026-04, Gadget reacts to the `401` its next sync gets by running the store's `shopifyShop` `uninstall` action. Before the switch, make that action do nothing unless its trigger is the `app/uninstalled` webhook. See [cutover.md](cutover.md).
-- **Don't copy a non-expiring token to save the exchange.** The template would use it and never upgrade it, which misses the 1 January 2027 deadline, and on 2026-04 or later Gadget's background job revokes it within the hour.
+- **Don't copy a non-expiring token to save the exchange.** The template would use it and never upgrade it, which misses the 1 January 2027 deadline, and Gadget can invalidate it through an automatic exchange on 2026-04 or later.
 
 ## Skip the handoff with application-only access tokens
 

@@ -333,17 +333,28 @@ insert into "widget" values (220, 1, 'from the dump', 'SKU-220', '2026-01-01T00:
     }
   });
 
-  it("deletes only the rows at or below the boundary that a complete export no longer has", async () => {
+  it("deletes missing imports and keeps target-only IDs even below the old example cutoff", async () => {
     const client = await admin.connect();
     try {
       await client.query("begin");
-      await client.query(`create schema gadget_export_final; create table gadget_export_final.widget (id numeric primary key)`);
-      await client.query("insert into widget (id, shop_id, name, updated_at) values (400, 1, 'still in Gadget', now()), (401, 1, 'deleted in Gadget', now()), (1000101, 1, 'the new app''s own', now())");
-      await client.query("insert into gadget_export_final.widget (id) values (400)");
-      // psql interpolates :"export_schema" as a quoted identifier
-      await client.query(sql("data-export.md", "scripts/delete-widgets.sql").replaceAll(':"export_schema"', '"gadget_export_final"'));
-      const { rows } = await client.query("select id::int from widget where id in (400, 401, 1000101) order by id");
-      assert.deepEqual(rows.map((row) => row.id), [400, 1000101]);
+      await client.query(`
+        create schema first_batch;
+        create table first_batch.widget (id numeric primary key);
+        insert into first_batch.widget values (1), (2);
+        create schema final_batch;
+        create table final_batch.widget (id numeric primary key);
+        insert into final_batch.widget values (1);
+        create temp table widget (id bigserial primary key);
+        insert into widget select id from first_batch.widget;
+      `);
+      await client.query(sql("schema-mapping.md", "db/after_import.sql"));
+      await client.query("insert into widget default values"); // 1,000,003 belongs to the new app
+      const reconcile = sql("data-export.md", "scripts/delete-widgets.sql")
+        .replaceAll(':"first_schema"', '"first_batch"')
+        .replaceAll(':"export_schema"', '"final_batch"');
+      await client.query(reconcile);
+      const { rows } = await client.query("select id::int from widget order by id");
+      assert.deepEqual(rows.map((row) => row.id), [1, 1_000_003]);
     } finally {
       await client.query("rollback");
       client.release();

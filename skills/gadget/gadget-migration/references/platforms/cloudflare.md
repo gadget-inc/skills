@@ -492,7 +492,7 @@ The order in [cutover.md](../cutover.md) and the guide's [Cut over to the new pl
 - **Uploaded files can go straight to R2:** export to **S3-compatible storage** with `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` as the endpoint, `auto` as the signing region, an R2 API token with **Object Read & Write** on that bucket, and only **Uploaded files attached to records** checked ([Search, files, and other services](https://docs.gadget.dev/guides/moving-to-another-platform/cloudflare#search-files-and-other-services)).
 - **Crons run from the deploy that adds them**, and a new one can take 15 minutes to start. Add `triggers.crons` in the deploy for the guide's **Move tokens** step, once each job that calls Shopify has a token. To stop them, deploy `"crons": []`.
 - **Backfills (Prepare) run as Workflows**, one instance per store, such as `instanceId("backfill", shop)`. Each instance makes 10,000 subrequests by default, and `limits.subrequests` raises it. A backfill from your computer gets `403` once the IP allowlist is enforced.
-- **The allowlist (Prepare) gets ASN `13335` and your countries.** Queue consumers, crons, and Workflows can run in countries placement doesn't cover, so let each kind of job run before you enforce.
+- **Prepare the allowlist.** Send requests from each Worker, queue consumer, cron and Workflow and use Shopify's **Test policy** to check the observed ASNs and countries. Allow only the networks each workload needs. A cross-zone header alone doesn't identify the source address Shopify evaluates. Each ASN rule allows up to 10 countries, and an unrestricted rule admits that network worldwide.
 - **Rollback.** `npx wrangler rollback --env production` moves the Worker back, not your migrations.
 
 ## What wasn't verified

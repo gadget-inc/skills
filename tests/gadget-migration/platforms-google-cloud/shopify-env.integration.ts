@@ -35,7 +35,7 @@ function start(env: Record<string, string>) {
 
 const all = { SHOPIFY_APP_URL: "https://app.example.com", SHOPIFY_API_KEY: "production-client-id", SHOPIFY_API_SECRET: "secret", SCOPES: "write_products" };
 
-describe("shopify.server.ts on a service without the Shopify variables (@shopify/shopify-app-react-router 3.0.2)", () => {
+describe("shopify.server.ts on a service without the Shopify variables (@shopify/shopify-app-react-router 4.0.8)", () => {
   it("starts with all of them", () => {
     assert.match(start(all), /started/);
   });

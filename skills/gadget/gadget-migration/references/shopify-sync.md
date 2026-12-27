@@ -98,7 +98,7 @@ Limits to plan around:
 - **Concurrency:** on API version 2026-01 and later, an app can run 5 bulk queries per store at once. Earlier versions allow 1.
 - **Shape:** up to 5 connections in one query, nested at most 2 levels.
 - **IP allowlist:** from 12 November 2026 Shopify blocks bulk operations from public apps that have no IP allowlist. See [cutover.md](cutover.md).
-- **Orders older than 60 days** need the `read_all_orders` scope. Without it the backfill silently returns only recent orders.
+- **Orders older than 60 days** require `read_all_orders` alongside `read_orders` or `write_orders`. Check [granted scopes](https://shopify.dev/docs/api/usage/access-scopes#checking-granted-access-scopes) with `currentAppInstallation.accessScopes` for each store. If you can't confirm historical access, export all fields of orders and their related models from Gadget.
 - **Values, not only names:** a GraphQL node differs from the webhook payload Gadget stored in ids (`gid://shopify/Order/5123456789` and `5123456789`), enums (`PAID` and `paid`), and money (`totalPriceSet.shopMoney.amount` and `total_price`). Convert every model's nodes the way `orderFromGraphql` does, and compare one record with its webhook payload before the first run.
 
 ## Reconcile on a schedule
@@ -164,6 +164,8 @@ export async function deleteMissing(
   const client = await pool.connect();
   try {
     await client.query("begin");
+    // The shop policy reads this transaction-local setting on this connection.
+    await client.query("select set_config('app.shop_id', $1, true)", [shopId.toString()]);
     // a row updated after the list started stays, and so does a row with no Shopify time
     const { rows } = await client.query(
       `delete from ${table} as stored
@@ -219,7 +221,7 @@ const deleted = await deleteMissing(pool, {
   table: "shopify_order",
   currentIds,
   listStartedAt,
-  // without read_all_orders the list holds the last 60 days of orders; keep a day of margin
+  // Set hasReadAllOrders from this installation's grants. If unsure, keep the 59-day window.
   createdSince: hasReadAllOrders ? undefined : new Date(listStartedAt.getTime() - 59 * 24 * 60 * 60 * 1000),
 });
 console.log(`deleted ${deleted.length} orders from shop ${shopId}`, deleted.map(String));

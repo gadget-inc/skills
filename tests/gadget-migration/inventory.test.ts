@@ -41,18 +41,24 @@ describe("inventory.ts on the sample app", () => {
   it("separates what to export from what Shopify can backfill", () => {
     // without read_all_orders a backfill misses orders older than 60 days, so every field is exported
     assert.match(output, /\| `shopifyOrder` \| `shopify_order` \| Shopify \| 1 boolean \| export every field: without `read_all_orders`, a backfill from Shopify returns only the last 60 days of orders/);
-    // with read_all_orders the backfill has every order, so only the field the app added is exported
+    // A requested scope in any config says nothing about a particular installation's grants.
     const withScope = mkdtempSync(join(tmpdir(), "inventory-"));
-    let scoped: string;
     try {
       cpSync(app, withScope, { recursive: true });
       const toml = join(withScope, "shopify.app.toml");
-      writeFileSync(toml, readFileSync(toml, "utf8").replace('scopes = "read_orders,', 'scopes = "read_all_orders,read_orders,'));
-      scoped = execFileSync(process.execPath, [script, withScope], { encoding: "utf8" });
+      const original = readFileSync(toml, "utf8");
+      for (const kind of ["required", "optional", "development"]) {
+        const requested = original.replace('scopes = "read_orders,', 'scopes = "read_all_orders,read_orders,');
+        const optional = original.replace("[access_scopes]", '[access_scopes]\noptional_scopes = ["read_all_orders"]');
+        writeFileSync(toml, kind === "required" ? requested : kind === "optional" ? optional : original);
+        if (kind === "development") writeFileSync(join(withScope, "shopify.app.dev.toml"), requested);
+        const scoped = execFileSync(process.execPath, [script, withScope], { encoding: "utf8" });
+        assert.match(scoped, /[Aa]ccess scopes: `read_all_orders(?:,|`)/, kind);
+        assert.match(scoped, /\| `shopifyOrder` .* export every field: .*granted scopes/, kind);
+      }
     } finally {
       rmSync(withScope, { recursive: true, force: true });
     }
-    assert.match(scoped, /\| `shopifyOrder` \| `shopify_order` \| Shopify \| 1 boolean \| backfill the 4 Shopify fields from Shopify; export only `reviewed`, with `id` \|/);
     // only the field the app added is exported; the metafield field comes back with the backfill
     assert.match(output, /\| `shopifyProduct` \| `shopify_product` \| Shopify \| [^|]+ \| backfill the 3 Shopify fields and 1 metafield field from Shopify; export only `featured`, with `id` \|/);
     assert.match(output, /`shopifyProduct\.careGuide` holds the Shopify metafield `custom\.care_guide`: backfill it from Shopify/);

@@ -5,7 +5,7 @@ description: Move a Gadget app to another platform, such as Vercel, Render, Rail
 
 # Moving a Gadget app to another platform
 
-A Gadget app is several services in one: a Postgres database, an API generated from your models, servers for actions and HTTP routes, a job queue, a scheduler, file storage, search, email, frontend hosting, and a Shopify connection. Gadget also did things your code never saw: it verified every request from Shopify, scoped every query to the current store, ignored stale webhooks, retried failed jobs, and refreshed Shopify tokens. A move means rebuilding each of these on purpose. The ones nobody rebuilds are the ones that break in production.
+A Gadget app is several services in one: a Postgres database, an API generated from your models, servers for actions and HTTP routes, a job queue, a scheduler, file storage, search, email, frontend hosting, and a Shopify connection. Gadget also did things your code never saw: it verified every request from Shopify, applied the store filters in your access control rules, ignored stale webhooks, retried failed jobs, and refreshed Shopify tokens. A move means rebuilding each of these on purpose. The ones nobody rebuilds are the ones that break in production.
 
 This skill gives you the order of work, code that runs on any Node-compatible host, and the pitfalls for each step. Gadget's public guide covers the same steps for people: https://docs.gadget.dev/guides/moving-to-another-platform
 
@@ -23,7 +23,7 @@ node path/to/skills/gadget-migration/scripts/inventory.ts . > MIGRATION_INVENTOR
 ## Order of work
 
 1. **Choose the platform.** Each part of the app needs a replacement: database, job queue, scheduler, sign-in, file storage, email, search. Put the database in the same region as the servers: Gadget ran them side by side, so code that makes many small queries per request pays a longer round trip on each one when they are apart. Once it's chosen, read [references/platforms/common.md](references/platforms/common.md) and the platform's file below, and run `scripts/preflight.ts` on the new app after each step.
-2. **Map the schema and export data** with **Settings** > **Data export**. [references/schema-mapping.md](references/schema-mapping.md), [references/data-export.md](references/data-export.md)
+2. **Map the schema and export data** with **Settings** > **Data export**. If it is unavailable, use the Internal API fallback for records. [references/schema-mapping.md](references/schema-mapping.md), [references/data-export.md](references/data-export.md)
 3. **Port actions.** [references/actions-and-transactions.md](references/actions-and-transactions.md)
 4. **Port background and scheduled actions.** [references/background-jobs.md](references/background-jobs.md)
 5. **Rebuild shop tenancy and permissions.** [references/shop-tenancy.md](references/shop-tenancy.md)
@@ -67,7 +67,7 @@ Use these when the inventory lists the feature:
 - **Every write from Shopify checks `updated_at`.** Shopify doesn't deliver webhooks in order, so a write without the check can replace new data with old.
 - **Every query is scoped to one store.** Take the store from a verified session token or webhook header, never from the request body.
 - **Every job can run twice.** Queues retry, and Shopify resends webhooks.
-- **Only one app holds a store's Shopify tokens at a time.** Two apps refreshing the same store retire each other's tokens, and on API version 2026-04 and later Gadget also replaces non-expiring tokens on its own, which revokes any copy.
+- **Only one app holds a store's Shopify tokens at a time.** Two apps refreshing the same store retire each other's tokens, and on API version 2026-04 and later an automatic exchange on eligible connections can revoke a copied non-expiring token.
 - **The new app is the same Shopify app.** It runs with the `client_id` and secret merchants already installed. A new Shopify app has no installs.
 - **The new app uses Gadget's Shopify API version.** Set the template's `apiVersion` and the TOML's `[webhooks]` `api_version` to the version the inventory reports. Upgrade later, as its own change.
 - **After the switch, nothing deploys from the Gadget editor.** On framework 1.7 and later that deploy points Shopify back at Gadget. Use `ggt deploy` if Gadget's code has to change.
@@ -78,7 +78,7 @@ Use these when the inventory lists the feature:
 Plan around these. They are true today and may change:
 
 - **No direct database access.** Records leave through **Settings** > **Data export**, which copies the models and fields you choose to your Postgres, a ZIP, or S3-compatible storage, and uploaded files to a ZIP or S3. It has no row filters and leaves out password hashes, so for those, and for a changes-only catch-up, use the Internal API script in [references/data-export.md](references/data-export.md).
-- **No one-step token handoff.** You read each store's tokens through the Internal API and clear Gadget's refresh token yourself, in the order [references/shopify-tokens.md](references/shopify-tokens.md) gives. Public apps can use application-only access tokens for background work instead, which retire nothing Gadget holds.
+- **No one-step token handoff.** Choose one client ID and an explicit batch of store IDs. Read the current tokens through the Internal API and verify the saved pair before clearing Gadget's refresh token, in the order [references/shopify-tokens.md](references/shopify-tokens.md) gives. Public apps can use application-only access tokens for background work instead, which retire nothing Gadget holds.
 - **No secret values.** `ggt var get` reads non-secret environment variables only. Get secret values from the service that issued them. `ggt var list` prints every name, secrets included, so compare it with the names on the new host before the switch.
 - **No sessions.** Every signed-in user of a web app signs in again. Password hashes do move: they are standard bcrypt ([references/users-and-auth.md](references/users-and-auth.md)).
 

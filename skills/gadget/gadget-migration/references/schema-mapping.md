@@ -124,7 +124,7 @@ Computed views, the `.gelly` files in `api/views` and the queries passed to `api
 
 ## Move sequences after loading
 
-Tables with their own id sequence start counting at 1. After loading exported records, move the sequence past the highest id, or the first new record collides with an imported one:
+Tables with their own id sequence start counting at 1. After the first load and before the new app writes, move the sequence past the highest id, or the first new record collides with an imported one:
 
 ```sql
 -- in db/after_import.sql
@@ -132,6 +132,8 @@ select setval(pg_get_serial_sequence('widget', 'id'), coalesce((select max(id) f
 ```
 
 The gap of 1,000,000 is for the records Gadget keeps creating between the export and the switch. They arrive in the final load with Gadget's next ids, and without the gap the new app hands out the same ids to its own records. Make the gap larger than the number of records Gadget could create in that window ([Reset id sequences](https://docs.gadget.dev/guides/moving-to-another-platform#reset-id-sequences)).
+
+Reserve this gap once. For [delete reconciliation](data-export.md#load-the-records), use the actual imported IDs. The sequence value alone cannot establish where a row came from.
 
 Keep the `coalesce` for a model with no exported records: there `max(id)` is null, `setval` with a null value changes nothing, and the sequence stays at 1, so Gadget's first record after the export and the new app's first record both get id 1. Tables for Shopify models use Shopify's ids and have no sequence.
 

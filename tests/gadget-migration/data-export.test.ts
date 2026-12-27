@@ -51,6 +51,15 @@ describe("the Internal API export script in data-export.md", () => {
     assert.equal(JSON.parse(lines(join(dir, "widget.ndjson"))[0]).name, 'record "1" \\ ünï');
   });
 
+  it("creates an empty file for a zero-row export or catch-up", () => {
+    const dir = project();
+    for (const args of [["widget"], ["widget", "2026-11-01T00:00:00Z"]]) {
+      const result = run(dir, args, { FAKE_TOTAL: "0" });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(readFileSync(join(dir, args.length === 1 ? "widget.ndjson" : "widget.changes.ndjson"), "utf8"), "");
+    }
+  });
+
   it("waits and retries when a request fails, with a longer wait each time", () => {
     const dir = project();
     const result = run(dir, ["widget"], { FAKE_TOTAL: "600", FAKE_FAIL_CALLS: "2,3,4" });

@@ -187,7 +187,9 @@ export async function verifySessionToken(token: string | null | undefined, optio
   if (!payload) return null;
 
   const shop = hostname(payload.dest);
-  if (!shop || shop !== hostname(payload.iss) || !SHOP_DOMAIN.test(shop)) return null;
+  if (!shop || !SHOP_DOMAIN.test(shop)) return null;
+  // Admin ID tokens require the exact HTTPS origin and Admin issuer, including the path.
+  if (payload.dest !== `https://${shop}` || payload.iss !== `${payload.dest}/admin`) return null;
 
   return { shop, payload };
 }

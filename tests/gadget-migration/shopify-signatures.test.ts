@@ -304,6 +304,17 @@ describe("verifySessionToken", () => {
     assert.equal(await verifySessionToken(jwt(attacker), options), null);
   });
 
+  it("requires the exact Admin issuer and HTTPS destination even when the hostname matches", async () => {
+    const options = { clientId, secrets: SECRET, nowSeconds: now };
+    const origin = basePayload.dest;
+    for (const iss of [origin, origin + "/admin/", origin + "/checkout", origin + "/admin?x=1"]) {
+      assert.equal(await verifySessionToken(jwt({ ...basePayload, iss }), options), null);
+    }
+    for (const dest of [origin + "/", origin + ":443", origin + "/admin", origin.replace("https:", "http:")]) {
+      assert.equal(await verifySessionToken(jwt({ ...basePayload, dest }), options), null);
+    }
+  });
+
   it("rejects a forged signature, alg none, and malformed tokens", async () => {
     const options = { clientId, secrets: SECRET, nowSeconds: now };
     assert.equal(await verifySessionToken(jwt(basePayload, undefined, "other-secret"), options), null);

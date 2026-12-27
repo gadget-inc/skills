@@ -87,6 +87,25 @@ try {
 }
 
 describe("shop-tenancy.md", { skip }, () => {
+  it("sweeps stale Shopify rows under the app role and releases the shop scope", async () => {
+    const { deleteMissing } = await importBlock(sql("shopify-sync.md", "app/jobs/deleteMissing.server.ts"));
+    await admin.query(`
+      create table sweep_order (id bigint primary key, shop_id bigint not null, shopify_updated_at timestamptz);
+      insert into sweep_order values (1, 17, '2026-01-01'), (2, 17, '2026-01-01'), (3, 18, '2026-01-01');
+    `);
+    await admin.query(sql("shop-tenancy.md", "db/migrations/shop_isolation.sql").replaceAll("audit_log", "sweep_order"));
+    try {
+      const removed = await deleteMissing(app, {
+        shopId: 17n, table: "sweep_order", currentIds: new Set([2n]), listStartedAt: new Date("2026-01-02"),
+      });
+      assert.deepEqual(removed, [1n]);
+      assert.deepEqual((await admin.query("select id::int from sweep_order order by id")).rows, [{ id: 2 }, { id: 3 }]);
+      assert.deepEqual((await app.query("select id from sweep_order")).rows, []);
+    } finally {
+      await admin.query("drop table sweep_order");
+    }
+  });
+
   it("withShop (node-postgres) returns only the current store's rows", async () => {
     const { withShop } = await pgWithShop();
     const rows = await withShop(app, 1n, async (client: pg.PoolClient) => (await client.query("select event from audit_log order by id")).rows);

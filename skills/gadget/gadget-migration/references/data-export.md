@@ -2,7 +2,7 @@
 
 ## What is this?
 
-You can't connect to a Gadget app's database, but **Settings** > **Data export** in the editor copies it out: every row of the models and fields you choose, with their ids, and uploaded files, source code, and non-secret environment variables if you want them. Use it for the first export and the final one. The [Internal API script](#export-with-the-internal-api) is the fallback for what Data export doesn't do: only some rows, such as one store's in a staged move; password hashes; and only the records changed since the first export.
+You can't connect to a Gadget app's database, but **Settings** > **Data export** in the editor copies it out: every row of the models and fields you choose, with their ids, and uploaded files, source code, and non-secret environment variables if you want them. Use it for the first export and the final one. If the option is unavailable to your account, use the Internal API fallback for records. The [Internal API script](#export-with-the-internal-api) is the fallback for what Data export doesn't do: only some rows, such as one store's in a staged move; password hashes; and only the records changed since the first export.
 
 Run `scripts/inventory.ts` first. Its model table says which models to export, which to backfill from Shopify, and which to skip.
 
@@ -100,14 +100,17 @@ for each row execute function set_updated_at();
 
 **Skip rows the new app deleted.** The `where` clause can't protect a row that no longer exists: a record the new app deleted before the final load has no row for `on conflict` to find, so the load inserts it again. If the new app deletes rows of this model before then, save each deleted id in a table such as `deleted_widget`, from the code that deletes or with an `after delete` trigger, and add `where id::bigint not in (select id from deleted_widget)` after `from :"export_schema".widget`.
 
-**Remove the records Gadget deleted.** A record deleted in Gadget is just missing from the final export. Delete only against an export that finished and holds every surviving id of the model, never against a changes-only catch-up, and limit the delete to ids at or below the sequence boundary from [schema-mapping.md](schema-mapping.md#move-sequences-after-loading), because the new app's own rows start above it. Run the same conditions as a `select` first:
+**Remove the records Gadget deleted.** Keep the IDs you imported from Gadget. For a first load into an empty table, use the first export as that list. If you skipped rows, loaded more batches or started with a populated table, record the IDs you actually imported in a separate staging table and use that instead.
+
+Only compare those IDs with a completed final export containing every surviving ID for the same model and stores. A changes-only catch-up cannot supply this list. Preview the candidates with a `select` using the same conditions before deleting them. Pass both schema names to `psql`.
 
 ```sql
 -- in scripts/delete-widgets.sql
+-- psql "$DATABASE_URL" -1 -v ON_ERROR_STOP=1 -v first_schema=gadget_export_first -v export_schema=gadget_export_final -f scripts/delete-widgets.sql
 delete from widget
--- the value you passed to setval
-where id <= 1000100
-  and not exists (select 1 from :"export_schema".widget exported where exported.id::bigint = widget.id);
+using :"first_schema".widget as imported
+where widget.id = imported.id::bigint
+  and not exists (select 1 from :"export_schema".widget as final where final.id::bigint = widget.id);
 ```
 
 ## Export with the Internal API
@@ -153,6 +156,7 @@ async function fetchPage(after: string | undefined) {
 
 let cursor = existsSync(checkpoint) ? readFileSync(checkpoint, "utf8").trim() || undefined : undefined;
 let exported = 0;
+appendFileSync(output, ""); // create an empty file for zero rows and preserve a partial export on resume
 
 for (;;) {
   const page = await fetchPage(cursor);
@@ -168,7 +172,7 @@ rmSync(checkpoint, { force: true });
 console.log(`exported ${exported} records from ${model}`);
 ```
 
-For a catch-up, pass the time you noted before the first Data export started. The file holds only records changed since, so it can't tell you what Gadget deleted. Each run appends to its file, so move the previous file aside before a second catch-up.
+For a catch-up, pass the time you noted before the first Data export started. The file holds only records changed since, so it can't tell you what Gadget deleted. Each run appends to its file. Use a clean output path for each new export or catch-up. Keep the file and its cursor together only when resuming the same run.
 
 A run that dies between writing a page and saving the cursor writes that page again on restart. Stage the file into a table shaped like Data export's, keeping the newest copy of each id, and pass `export_schema=gadget_api_export` to the load script above. CSV mode with quote and delimiter characters that never appear in the file keeps the backslashes inside JSON strings:
 
@@ -215,7 +219,9 @@ Select **Uploaded files attached to records** in a ZIP or S3 export, and keep `i
 
 ## Shopify models
 
-Don't export the data in Shopify models. Backfill it from Shopify instead ([shopify-sync.md](shopify-sync.md)), and in Data export select only `id` and the fields your app added, such as a `reviewed` flag on `shopifyOrder`. Join them back on the Shopify id after the backfill. Fields connected to a Shopify metafield are Shopify's data too, so the backfill covers them: read the metafields with the resource. The inventory script lists both kinds. Without the `read_all_orders` scope the backfill returns only the last 60 days of orders, so export every field of order models instead.
+Export every field of orders and related models unless you've verified that each installation has `read_all_orders` with `read_orders` or `write_orders`. A scope in a TOML file only describes what the app requests. Check [granted scopes](https://shopify.dev/docs/api/usage/access-scopes#checking-granted-access-scopes) with `currentAppInstallation.accessScopes`. Without historical access, Shopify returns only the last 60 days of orders. Load older records from Gadget and keep them out of the recent-order delete sweep.
+
+For data you can [backfill from Shopify](shopify-sync.md), export only `id` and the fields your app added, such as a `reviewed` flag on `shopifyOrder`. Join them back on the Shopify ID after the backfill. Read metafields with the resource if you rely on the backfill to restore them. The inventory script lists both kinds.
 
 Three models are not Shopify's data, so Shopify can't give them back:
 

@@ -15,16 +15,18 @@ const script = blocks("shopify-tokens.md", "scripts/move-shopify-tokens.ts")[0];
 const tokensModule = blocks("shopify-tokens.md", "app/shopify/tokens.server.ts")[0];
 const workDirs: string[] = [];
 
-type Shop = { id: string; myshopifyDomain: string; accessToken: string; grantedScopes?: string[]; refreshToken?: string | null; accessTokenExpiresAt?: string | null; refreshTokenExpiresAt?: string | null };
+type Shop = { id: string; installedViaApiKey?: string; myshopifyDomain: string; accessToken: string; grantedScopes?: string[]; refreshToken?: string | null; accessTokenExpiresAt?: string | null; refreshTokenExpiresAt?: string | null };
 
 // a store whose token Gadget got before API version 2026-04: it never expires and has no refresh token
-const nonExpiring = (name: string): Shop => ({ id: name, myshopifyDomain: `${name}.myshopify.com`, accessToken: `gadget-access-${name}`, grantedScopes: ["read_orders"] });
+const nonExpiring = (name: string): Shop => ({ id: name, installedViaApiKey: "client-id-123", myshopifyDomain: `${name}.myshopify.com`, accessToken: `gadget-access-${name}`, grantedScopes: ["read_orders"] });
+const accessExpiry = new Date(Date.now() + 3600_000).toISOString();
+const refreshExpiry = new Date(Date.now() + 90 * 86400_000).toISOString();
 // a store with an expiring pair
 const expiring = (name: string): Shop => ({
   ...nonExpiring(name),
   refreshToken: `gadget-refresh-${name}`,
-  accessTokenExpiresAt: "2026-11-09T11:00:00.000Z",
-  refreshTokenExpiresAt: "2027-02-07T10:00:00.000Z",
+  accessTokenExpiresAt: accessExpiry,
+  refreshTokenExpiresAt: refreshExpiry,
 });
 
 // A scratch project laid out like the new app: the script, the token module it imports, and the
@@ -52,6 +54,7 @@ function run(dir: string, env: Record<string, string> = {}) {
     env: {
       ...process.env,
       GADGET_EXPORT_API_KEY: "test-key",
+      MOVE_SHOP_IDS: JSON.parse(readFileSync(join(dir, "shops.json"), "utf8")).map((shop: Shop) => shop.id).join(","),
       SHOPIFY_API_KEY: "client-id-123",
       SHOPIFY_API_SECRET: "hush",
       FAKE_SHOPS: join(dir, "shops.json"),
@@ -81,13 +84,65 @@ describe("the token move script in shopify-tokens.md", () => {
       isOnline: false,
       scope: "read_orders",
       accessToken: "gadget-access-a",
-      expires: "2026-11-09T11:00:00.000Z",
+      expires: accessExpiry,
       refreshToken: "gadget-refresh-a",
-      refreshTokenExpires: "2027-02-07T10:00:00.000Z",
+      refreshTokenExpires: refreshExpiry,
     });
     assert.deepEqual(lines(join(dir, "updates.log")), [{ id: "a", changes: { refreshToken: null } }]);
     // a pair that already expires needs no request to Shopify
     assert.deepEqual(lines(join(dir, "fetches.log")), []);
+  });
+
+  it("requires the Shopify client ID and an explicit batch before making changes", () => {
+    for (const env of [{ SHOPIFY_API_KEY: "" }, { MOVE_SHOP_IDS: "" }, { MOVE_SHOP_IDS: "a, " }]) {
+      const dir = project([expiring("a")]);
+      assert.notEqual(run(dir, env).status, 0);
+      assert.deepEqual(sessions(dir), {});
+      assert.deepEqual(lines(join(dir, "updates.log")), []);
+    }
+  });
+
+  it("only moves selected stores installed through the configured app, even if the API returns more", () => {
+    const dir = project([
+      expiring("a"), { ...expiring("b"), installedViaApiKey: "another-app" }, expiring("c"),
+      { ...nonExpiring("d"), installedViaApiKey: undefined },
+    ]);
+    const result = run(dir, { MOVE_SHOP_IDS: "a,b,d", FAKE_EXTRA_ROWS: "1" });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /shop IDs: b, d/);
+    assert.deepEqual(Object.keys(sessions(dir)), ["offline_a.myshopify.com"]);
+    assert.deepEqual(lines(join(dir, "updates.log")), [{ id: "a", changes: { refreshToken: null } }]);
+    assert.deepEqual(lines(join(dir, "fetches.log")), []);
+  });
+
+  it("leaves an unselected store untouched in a staged move", () => {
+    const dir = project([expiring("a"), nonExpiring("b")]);
+    const result = run(dir, { MOVE_SHOP_IDS: "a" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(Object.keys(sessions(dir)), ["offline_a.myshopify.com"]);
+    assert.deepEqual(lines(join(dir, "fetches.log")), []);
+  });
+
+  it("preserves the source if the target holds a different or unusable offline session", () => {
+    const saved = {
+      id: "offline_a.myshopify.com", shop: "a.myshopify.com", isOnline: false, accessToken: "gadget-access-a",
+      expires: accessExpiry, refreshToken: "gadget-refresh-a", refreshTokenExpires: refreshExpiry,
+    };
+    for (const change of [{ refreshToken: "different" }, { refreshToken: null }, { refreshTokenExpires: "2000-01-01" }, { isOnline: true }]) {
+      const session = { ...saved, ...change };
+      const dir = project([expiring("a")], { [saved.id]: session });
+      assert.equal(run(dir).status, 1);
+      assert.deepEqual(sessions(dir)[saved.id], session);
+      assert.deepEqual(lines(join(dir, "updates.log")), []);
+    }
+  });
+
+  it("rechecks the source before clearing a pair that changed during the handoff", () => {
+    const dir = project([expiring("a")]);
+    const result = run(dir, { FAKE_ROTATE: "a" });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Conflicting session/);
+    assert.deepEqual(lines(join(dir, "updates.log")), []);
   });
 
   it("exchanges a non-expiring token and saves the new pair, with nothing to clear in Gadget", () => {
@@ -107,7 +162,7 @@ describe("the token move script in shopify-tokens.md", () => {
     assert.equal(result.status, 0, result.stderr);
     // the stores before and after the refused one both moved
     assert.deepEqual(Object.keys(sessions(dir)).sort(), ["offline_a.myshopify.com", "offline_c.myshopify.com"]);
-    assert.match(result.stderr, /failed b\.myshopify\.com: Shopify answered 401/);
+    assert.match(result.stderr, /failed b\.myshopify\.com: Shopify requires reauthorization/);
     assert.match(result.stdout, /1 stores need their merchant to open the app: b\.myshopify\.com/);
   });
 
@@ -159,7 +214,10 @@ describe("the token move script in shopify-tokens.md", () => {
   });
 
   it("leaves a merchant's fresh session alone, and sends Gadget no update when it has no refresh token to clear", () => {
-    const fresh = { id: "offline_a.myshopify.com", shop: "a.myshopify.com", accessToken: "from-token-exchange" };
+    const fresh = {
+      id: "offline_a.myshopify.com", shop: "a.myshopify.com", isOnline: false,
+      accessToken: "from-token-exchange", expires: accessExpiry, refreshToken: "merchant-refresh", refreshTokenExpires: refreshExpiry,
+    };
     const dir = project([nonExpiring("a")], { "offline_a.myshopify.com": fresh });
     const result = run(dir);
     assert.equal(result.status, 0, result.stderr);
