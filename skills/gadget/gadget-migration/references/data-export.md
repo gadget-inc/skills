@@ -91,16 +91,16 @@ Run the loader by itself only for the first import into an empty target. For eve
 
 Gadget set `updatedAt` to `statement_timestamp()` on every update and upsert, and the new app has to do the same. Prisma's `@updatedAt` covers only the writes Prisma makes. For every other writer, set `updated_at` in the update or add a trigger. Either way, give `created_at` and `updated_at` a default of `now()`, because Gadget set both and the schema files list neither.
 
-A trigger that always writes the current time can hide a Gadget edit made between the first export and the first load. Preserve the timestamp supplied by the import. Linking an ID during rollback must also leave the timestamp alone, or the next import can skip a newer edit from Gadget.
+A trigger that always writes the current time can hide a Gadget edit made between the first export and the first load. Preserve the timestamp supplied by the import. During [rollback](cutover.md#link-a-record-created-after-the-switch), preserve both timestamps read back from Gadget, even when only the creation time differs.
 
 ```sql
 -- in db/migrations/widget_updated_at.sql
 create function set_updated_at() returns trigger language plpgsql as $$
 begin
-  -- Ignore the mapping and generated columns. The load supplies updated_at.
+  -- The importer owns the mapping and creation time. Ignore the generated SKU.
   if new.updated_at is not distinct from old.updated_at
-     and (to_jsonb(new) - 'gadget_source_id' - 'sku_fold')
-         is distinct from (to_jsonb(old) - 'gadget_source_id' - 'sku_fold') then
+     and (to_jsonb(new) - 'gadget_source_id' - 'created_at' - 'sku_fold')
+         is distinct from (to_jsonb(old) - 'gadget_source_id' - 'created_at' - 'sku_fold') then
     new.updated_at := statement_timestamp();
   end if;
   return new;
@@ -117,7 +117,7 @@ for each row execute function set_updated_at();
 
 A line can move to another sheet without changing the line count or the total. A foreign key check still passes if both sheets exist. Comparing the destination to the file you just loaded misses a wrong sheet in that file.
 
-1. Keep the **imported baseline**. For a first load into an empty table, keep the first export. If you skipped records or loaded several batches, save the version actually imported for each ID, including its store, parent IDs, fields and timestamps. Keep these values separate from later destination edits.
+1. Keep the **imported baseline**. For a first load into an empty table, keep the first export. If you skipped records or loaded several batches, save the version actually imported for each ID, including its store, parent IDs, fields and timestamps. Keep these values separate from later destination edits. After a rollback, use the [verified rollback snapshot](cutover.md#link-a-record-created-after-the-switch) as the new baseline.
 2. Stop Gadget writes, drain jobs and wait for the replica to catch up. Take a complete final export for the same environment, model and stores. **Read Gadget again independently** into a separate schema, for example with the [Internal API](#export-with-the-internal-api) without a time filter. Confirm both reads completed and covered the intended stores, including any with zero survivors. Keep the three schemas read-only. A copy of the final file or the ZIP's row totals cannot serve as the independent read.
 3. Build a **source manifest** from that second read. Include each record's source ID, store, every parent source ID and a checksum of its normalized fields. Match the export and destination against it in both directions. Preserve nulls, zeroes, decimal precision and timestamp precision. Normalize values that the two export paths represent differently before comparing them.
 4. Compare each surviving ID with its imported baseline and the verified source **before** writing. A destination rename at 10:05 can disappear when Gadget updates only the SKU at 10:10. A timestamp check accepts the later row, and a comparison after the load misses the loss. Allow an unchanged destination, a new ID absent on both the first import and the destination, or an exact retry. Stop on any other change, including a missing imported row. Resolve the conflict and record the agreed values before retrying.

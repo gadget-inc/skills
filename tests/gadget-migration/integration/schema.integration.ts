@@ -1,5 +1,5 @@
 // Runs the SQL and the Prisma schema in references/schema-mapping.md, the restore, staging, load, and
-// delete scripts in references/data-export.md (through psql), and the read query in references/frontend.md,
+// delete scripts in references/data-export.md (through psql), the rollback link in cutover.md and the read query in frontend.md,
 // against Postgres. See tests/README.md.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -307,32 +307,6 @@ insert into "widget" values (220, 1, 'from the dump', 'SKU-220', '2026-01-01T00:
     assert.deepEqual(await names([1_000_001]), { 1000001: "local" });
   });
 
-  it("links a rollback write only to the verified store and reimports it without duplicating it", async (t) => {
-    const link = sql("cutover.md", "scripts/link-rollback-widget.sql");
-    await admin.query(sql("data-export.md", "db/migrations/widget_updated_at.sql"));
-    t.after(async () => {
-      await admin.query("drop trigger widget_set_updated_at on widget; drop function set_updated_at()");
-    });
-    await admin.query("insert into shopify_shop (id, myshopify_domain) values (42, 'example-42.myshopify.com')");
-    await admin.query(`${widget} values (9001, 42, 'local', 'keep-time', '2026-10-01'), (9002, 42, 'other', null, '2026-10-01')`);
-    assert.equal((await admin.query(link, [42, 9001, null])).rowCount, 0);
-    assert.equal((await admin.query(link, [7, 9001, 104])).rowCount, 0);
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const result = await admin.query(link, [42, 9001, 104]);
-      assert.deepEqual(result.rows, [{ id: "9001", gadget_source_id: "104" }]);
-    }
-    assert.equal((await admin.query(link, [42, 9001, 105])).rowCount, 0);
-    await assert.rejects(admin.query(link, [42, 9002, 104]), { code: "23505" });
-    assert.equal((await admin.query("select updated_at = '2026-10-01' as unchanged from widget where id = 9001")).rows[0].unchanged, true);
-
-    const incoming = [record(104, "edited in Gadget", "2026-11-01T00:00:00Z", null, "42")];
-    apiLoad(incoming, mapped);
-    apiLoad(incoming, mapped);
-    const { rows } = await admin.query("select id, shop_id, name from widget where gadget_source_id = 104 or id = 9001");
-    assert.deepEqual(rows, [{ id: "9001", shop_id: "42", name: "edited in Gadget" }]);
-    assert.deepEqual(await names([9002]), { 9002: "other" });
-  });
-
   it("applies a later export, and never lets an older copy overwrite a newer row", async () => {
     apiLoad([record(210, "renamed", "2026-11-05T00:00:00.000Z")]);
     assert.deepEqual(await names([210]), { 210: "renamed" });
@@ -371,10 +345,10 @@ insert into "widget" values (220, 1, 'from the dump', 'SKU-220', '2026-01-01T00:
 
   describe("reconcile-widgets.sql", () => {
     const dir = mkdtempSync(join(scratch, "reconcile-"));
-    const reconcile = (manifest = "source_check", loader = mapped, counts: Record<string, number> = { 1: 1, 13: 1 }) => {
+    const reconcile = (manifest = "source_check", loader = mapped, counts: Record<string, number> = { 1: 1, 13: 1 }, baseline = "first_batch") => {
       writeFileSync(join(dir, "load-widgets.sql"), loader);
       writeFileSync(join(dir, "reconcile-widgets.sql"), sql("data-export.md", "scripts/reconcile-widgets.sql"));
-      psql(["-1", "-v", "first_schema=first_batch", "-v", "export_schema=final_batch", "-v", `manifest_schema=${manifest}`,
+      psql(["-1", "-v", `first_schema=${baseline}`, "-v", "export_schema=final_batch", "-v", `manifest_schema=${manifest}`,
         "-v", `shop_counts=${JSON.stringify(counts)}`, "-c", "set local search_path to target", "-f", "reconcile-widgets.sql"], dir);
     };
     const destination = async () => (await admin.query("select * from target.widget order by id")).rows;
@@ -413,6 +387,118 @@ insert into "widget" values (220, 1, 'from the dump', 'SKU-220', '2026-01-01T00:
           (1, 13, 'edited', null, '2026-01-01', '2026-01-02'),
           (4, 1, 'new', 'A', '2026-01-02', '2026-01-02');
       `);
+    });
+
+    describe("link-rollback-widget.sql", () => {
+      const link = sql("cutover.md", "scripts/link-rollback-widget.sql");
+      const localTimes = ["2026-10-01 01:02:03.123456Z", "2026-10-02 04:05:06.654321Z"];
+      const params = [42, 9001, 104, ...localTimes];
+      const reload = () => reconcile("source_check", mapped, { 42: 1 }, "rollback_base");
+      let client: pg.PoolClient;
+
+      before(async () => {
+        client = await admin.connect();
+        await client.query("set search_path to target");
+        await client.query("create schema rollback_base; create table rollback_base.widget (like first_batch.widget including all)");
+        await client.query(sql("data-export.md", "db/migrations/widget_updated_at.sql"));
+      });
+
+      after(async () => {
+        try {
+          await client.query("drop trigger widget_set_updated_at on widget; drop function set_updated_at(); reset search_path");
+        } finally {
+          client.release();
+        }
+      });
+
+      beforeEach(async () => {
+        await client.query(`
+          truncate widget, rollback_base.widget, final_batch.widget, source_check.widget;
+          insert into rollback_base.widget values (104, 42, 'local', null, '2026-10-03T00:00:00Z', '2026-10-04T00:00:00Z');
+          insert into final_batch.widget select * from rollback_base.widget;
+          insert into source_check.widget select * from rollback_base.widget;
+        `);
+        await client.query(`
+          insert into widget (id, shop_id, name, created_at, updated_at)
+          values (9001, 42, 'local', $1, $2)
+        `, localTimes);
+      });
+
+      it("reconciles twice after Gadget assigns new timestamps, then accepts a later Gadget edit", async () => {
+        // Linking only the ID used to pass a plain upsert but fail the real reconciliation.
+        await client.query("update widget set gadget_source_id = 104 where id = 9001");
+        assert.throws(reload, /Destination changed before update for widget 104/);
+        await client.query("update widget set gadget_source_id = null where id = 9001");
+        for (let i = 0; i < 2; i++) {
+          const result = await client.query(link, params);
+          assert.deepEqual(result.rows, [{
+            id: "9001", gadget_source_id: "104", created_at: new Date("2026-10-03T00:00:00Z"), updated_at: new Date("2026-10-04T00:00:00Z"),
+          }]);
+        }
+        const linked = await destination();
+        reload();
+        reload();
+        assert.deepEqual(await destination(), linked);
+
+        for (const schema of ["final_batch", "source_check"]) {
+          await client.query(`update ${schema}.widget set name = 'edited in Gadget', "updatedAt" = '2026-10-05T00:00:00Z'`);
+        }
+        reload();
+        reload();
+        assert.deepEqual((await destination()).map(r => [r.id, r.gadget_source_id, r.name]), [
+          ["9001", "104", "edited in Gadget"],
+        ]);
+      });
+
+      it("preserves the supplied update time when only the creation time differs", async () => {
+        await client.query("update widget set updated_at = '2026-10-04T00:00:00Z' where id = 9001");
+        const result = await client.query(link, [42, 9001, 104, localTimes[0], "2026-10-04T00:00:00Z"]);
+        assert.equal(result.rowCount, 1);
+        reload();
+      });
+
+      it("refuses missing, cross-store, conflicting and duplicate mappings or a changed local version", async () => {
+        await client.query(`
+          insert into rollback_base.widget values
+            (105, 42, 'local', null, '2026-10-03T00:00:00Z', '2026-10-04T00:00:00Z'),
+            (106, 7, 'local', null, '2026-10-03T00:00:00Z', '2026-10-04T00:00:00Z'),
+            (107, 42, 'local', 'different', '2026-10-03T00:00:00Z', '2026-10-04T00:00:00Z'),
+            (108, 42, 'local', null, '2026-10-03T00:00:00Z', null)
+        `);
+        const before = await destination();
+        for (const ids of [[42, 9001, null], [7, 9001, 104], [42, 9001, 106], [42, 9001, 107], [42, 9001, 108]]) {
+          assert.equal((await client.query(link, [...ids, ...localTimes])).rowCount, 0);
+        }
+        assert.equal((await client.query(link, [42, 9001, 104, localTimes[0], "2026-10-02 04:05:06.654320Z"])).rowCount, 0);
+        assert.deepEqual(await destination(), before);
+        assert.equal((await client.query(link, params)).rowCount, 1);
+        assert.equal((await client.query(link, [42, 9001, 105, "2026-10-03T00:00:00Z", "2026-10-04T00:00:00Z"])).rowCount, 0);
+        await client.query("insert into widget (id, shop_id, name, created_at, updated_at) values (9002, 42, 'local', $1, $2)", localTimes);
+        await assert.rejects(client.query(link, [42, 9002, 104, ...localTimes]), { code: "23505" });
+      });
+
+      it("reconciles an existing mapping and refuses to reset a more recent timestamp on retry", async () => {
+        await client.query("update widget set gadget_source_id = 104, created_at = '2026-10-03T00:00:00Z', updated_at = '2026-10-03T12:00:00Z' where id = 9001");
+        const existing = [42, 9001, 104, "2026-10-03T00:00:00Z", "2026-10-03T12:00:00Z"];
+        assert.equal((await client.query(link, existing)).rowCount, 1);
+        reload();
+        await client.query("update widget set updated_at = '2026-10-06T00:00:00Z' where id = 9001");
+        const newer = await destination();
+        assert.equal((await client.query(link, existing)).rowCount, 0);
+        assert.deepEqual(await destination(), newer);
+      });
+
+      it("protects a real edit from both an old link retry and a later import", async () => {
+        await client.query(link, params);
+        await client.query("update widget set name = 'local edit', updated_at = '2026-10-06T00:00:00Z' where id = 9001");
+        for (const schema of ["final_batch", "source_check"]) {
+          await client.query(`update ${schema}.widget set sku = 'B', "updatedAt" = '2026-11-01T00:00:00Z'`);
+        }
+        const edited = await destination();
+        assert.equal((await client.query(link, params)).rowCount, 0);
+        assert.throws(reload, /Destination changed before update for widget 104/);
+        assert.deepEqual(await destination(), edited);
+      });
     });
 
     it("deletes only unchanged imports, keeps a colliding local ID and repeats cleanly", async () => {

@@ -174,23 +174,31 @@ Moving back is cheap only for stores the new app holds no session for. Step 8 gi
 
 Suppose store `42` created widget `9001` on the destination. Its [source ID](data-export.md#load-the-records) is null. Gadget assigns it ID `104` when you copy it back.
 
-1. Log a stable key before creating the record in Gadget. Use an existing immutable unique key or include a value such as `move-a:widget:42:9001` in a unique field on the record. On retry, look up that key first. If the response was lost and you can't establish whether the create succeeded, stop. A matching name alone proves nothing.
-2. Verify the returned record's store, key and values. Save both IDs. For existing imports, use the mapped Gadget ID for updates and confirmed deletes. Resolve conflicting edits before writing.
-3. Run this parameterized query in a destination transaction. Bind the verified store ID, destination ID and Gadget ID in that order, here `[42, 9001, 104]`.
+Gadget sets its own `createdAt` and `updatedAt` when it creates the record. If you link only the IDs, the next reconciliation can flag a conflict even when all the business fields match.
+
+1. Pause writes on both sides. Save the original destination row and timestamps for audit. For a new record, log an immutable unique key and include it in the Gadget write, for example `move-a:widget:42:9001`. After a timeout, look up that key before retrying. Stop if you can't verify the result. For existing imports, resolve conflicts first and use the saved Gadget IDs for updates and confirmed deletes.
+2. With writes still paused, read the full model back from Gadget for the affected stores. Stage it in a fresh, read-only `rollback_base.widget` with the export columns and a primary key on `id`. Verify each restored record's store, key, Gadget ID, normalized fields and translated parent IDs against the saved record. Stop on any unexplained difference.
+3. For each restored create or update, save the ID and timestamps together in a destination transaction. Bind the verified store ID, local ID and Gadget ID (`42`, `9001`, `104`), then the original local `created_at` and `updated_at` at full precision. Compare every imported field. The query accepts the original row or an identical retry.
 
 ```sql
 -- in scripts/link-rollback-widget.sql
-update widget
-set gadget_source_id = $3
-where shop_id = $1 and id = $2
-  and $3::bigint is not null
-  and (gadget_source_id is null or gadget_source_id = $3)
-returning id, gadget_source_id;
+update widget as w
+set gadget_source_id = g.id, created_at = g."createdAt", updated_at = g."updatedAt"
+from rollback_base.widget as g
+where w.shop_id = $1 and w.id = $2 and g.id = $3 and g.shop = w.shop_id
+  and (w.gadget_source_id is null or w.gadget_source_id = g.id)
+  and g."createdAt" is not null and g."updatedAt" is not null
+  and ((w.created_at, w.updated_at) = ($4::timestamptz, $5::timestamptz)
+       or (w.gadget_source_id, w.created_at, w.updated_at) = (g.id, g."createdAt", g."updatedAt"))
+  and (w.name, w.sku) is not distinct from (g.name, g.sku)
+returning w.id, w.gadget_source_id, w.created_at, w.updated_at;
 ```
 
-Commit only if exactly one row returns the expected pair. A different store or a conflicting mapping returns no row, and another row claiming the same Gadget ID violates the unique constraint. Roll back and investigate either failure. Check any `updated_at` trigger before running this query. Changing only the mapping should leave the business timestamp intact so the next load can compare edits correctly.
+Commit only if exactly one row returns the expected IDs and both Gadget timestamps. Roll back on a missing row, a conflicting mapping, a uniqueness violation or a trigger that overwrites a supplied time.
 
-Before switching again, use [separate destination IDs](schema-mapping.md#move-sequences-after-loading) for subsequent loads. Translate references in both directions, including foreign keys and queued arguments. Reload twice and check that Gadget `104` still resolves to destination `9001`, the values agree and each side has one copy.
+Before reopening writes, verify the complete snapshot against the destination, including unchanged records and confirmed deletions. Pass `-v first_schema=rollback_base` to the next [reconciliation](data-export.md#reconcile-custom-records-before-committing). Keep the old baseline for audit.
+
+Use [separate destination IDs](schema-mapping.md#move-sequences-after-loading) and translate foreign keys and queued arguments through the mapping. Take a fresh final export and an independent read. Reconcile the same batch twice. Check that Gadget `104` still maps to exactly one local widget `9001`. In rehearsal, verify that a later Gadget edit imports and that a conflicting local edit stops the batch.
 
 ## Moving stores in stages
 

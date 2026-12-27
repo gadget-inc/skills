@@ -24,7 +24,7 @@ node --test "tests/**/*.test.ts"
 
 Each folder has its own `package.json`. Run `npm install` once in each.
 
-Postgres and Redis, from `gadget-migration/integration`. `DATABASE_URL` must be a superuser, because the tests create scratch databases and the `app_user` and `storefront_user` roles. Without `REDIS_URL` the BullMQ tests skip, and without `PGBOUNCER_BIN` the connection pooler tests skip. `schema.integration.ts` skips its vector test when pgvector isn't installed. Its `data-export.md` tests run `psql`, so it has to be on `PATH`. They exercise overlapping edits, missing stores, SKU swaps, genuine duplicates and retries against the reference SQL.
+Postgres and Redis, from `gadget-migration/integration`. `DATABASE_URL` must be a superuser, because the tests create scratch databases and the `app_user` and `storefront_user` roles. Without `REDIS_URL` the BullMQ tests skip, and without `PGBOUNCER_BIN` the connection pooler tests skip. `schema.integration.ts` skips its vector test when pgvector isn't installed. Its `data-export.md` tests run `psql`, so it has to be on `PATH`. They exercise overlapping edits, missing stores, SKU swaps, genuine duplicates and retries against the reference SQL. The rollback tests link records with new Gadget timestamps, reconcile twice, then check that a later Gadget edit imports and a conflicting local edit stops the batch.
 
 ```bash
 cd tests/gadget-migration/integration

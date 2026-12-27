@@ -32,7 +32,7 @@ Follow the actions into their helpers. For each query under **Query page sizes**
 6. **Rebuild the Shopify connection.** [references/shopify-signatures.md](references/shopify-signatures.md), [references/shopify-webhooks.md](references/shopify-webhooks.md), [references/shopify-sync.md](references/shopify-sync.md), [references/shopify-tokens.md](references/shopify-tokens.md)
 7. **Replace the frontend client.** [references/frontend.md](references/frontend.md)
 8. **Move users and sign-in.** [references/users-and-auth.md](references/users-and-auth.md)
-9. **Cut over.** Read [references/cutover.md](references/cutover.md) before step 1 to plan for IP allowlists, email domains and external callers. Rehearse [moving back](references/cutover.md#moving-back) with a record created on the new host, then repeat the import and check that you still have one copy.
+9. **Cut over.** Read [references/cutover.md](references/cutover.md) before step 1 to plan for IP allowlists, email domains and external callers. Rehearse [moving back](references/cutover.md#moving-back) with a record created on the new host. Save its verified Gadget ID and timestamps together, then reconcile twice against the new baseline and check for duplicates.
 
 Read the platform's reference alongside the steps. Each has checks to run, the errors you'll see and their fixes, and complete config and worker files, with links to Gadget's guide for that platform. Start with [references/platforms/common.md](references/platforms/common.md), which covers the pitfalls every host shares. Each vendor publishes its own skill for platform basics; load it alongside ours, which covers only what changes because the app came from Gadget:
 
