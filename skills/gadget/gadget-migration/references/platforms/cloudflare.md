@@ -77,7 +77,7 @@ Every row was reproduced locally with Wrangler 4.160.0, with the Cloudflare Vite
 
 ## Complete examples
 
-These files run Shopify's React Router template on Workers with node-postgres, next to two files from the guide: [`app/db.server.ts`](https://docs.gadget.dev/guides/moving-to-another-platform/cloudflare#connect-through-hyperdrive) with `withDb`, and [`app/session-storage.server.ts`](https://docs.gadget.dev/guides/moving-to-another-platform/cloudflare#run-shopify-s-app-template-on-workers) with `workerSessionStorage`. The files under `app/services/` that they import, other than `files.server.ts`, are your own code: `handleWebhook({ shop, topic, payload })`, `reconcileShop(shop)`, and `notifyExternalSystem(job)`. Built for staging and served by the Vite plugin against local Postgres, the app answered two deliveries of one webhook with `200` and ran one Workflow, the `0 2 * * *` cron deleted 12,000 old `audit_log` rows in 5,000-row steps, and the hourly cron started one `ReconcileShop` per store.
+These files run Shopify's React Router template on Workers with node-postgres, next to two files from the guide: [`app/db.server.ts`](https://docs.gadget.dev/guides/moving-to-another-platform/cloudflare#connect-through-hyperdrive) with `withDb`, and [`app/session-storage.server.ts`](https://docs.gadget.dev/guides/moving-to-another-platform/cloudflare#run-shopify-s-app-template-on-workers) with `workerSessionStorage`. The files under `app/services/` that they import, other than `files.server.ts`, are your own code: `handleWebhook({ shop, topic, payload, webhookId, cutover })`, `reconcileShop(shop)`, and `notifyExternalSystem(job)`. Built for staging and served by the Vite plugin against local Postgres, the app answered two deliveries of one webhook with `200` and ran one Workflow, the `0 2 * * *` cron deleted 12,000 old `audit_log` rows in 5,000-row steps, and the hourly cron started one `ReconcileShop` per store.
 
 ### `wrangler.jsonc`
 
@@ -258,14 +258,14 @@ export async function consumeExternal(batch: MessageBatch<ExternalJob>, env: Env
 }
 ```
 
-`ProcessWebhook` runs each webhook that the guide's [webhook route](https://docs.gadget.dev/guides/moving-to-another-platform/cloudflare#receive-webhooks) starts, with `{ shop, topic, payload }` as its parameters:
+`ProcessWebhook` runs each webhook that the guide's [webhook route](https://docs.gadget.dev/guides/moving-to-another-platform/cloudflare#receive-webhooks) starts, with `{ shop, topic, payload, webhookId, cutover }` as its parameters:
 
 ```typescript
 // in workers/workflows/process-webhook.ts
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
 import { handleWebhook } from "../../app/services/webhooks.server";
 
-type WebhookParams = { shop: string; topic: string; payload: unknown };
+type WebhookParams = { shop: string; topic: string; payload: unknown; webhookId: string; cutover: boolean };
 
 export class ProcessWebhook extends WorkflowEntrypoint<Env, WebhookParams> {
   async run(event: WorkflowEvent<WebhookParams>, step: WorkflowStep) {

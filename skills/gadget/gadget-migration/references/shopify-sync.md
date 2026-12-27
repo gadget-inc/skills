@@ -17,7 +17,7 @@ Paging through a connection stops at 25,000 objects, and every page counts again
 // in app/jobs/backfill.server.ts
 const START_BULK_QUERY = `#graphql
   mutation StartBackfill($query: String!) {
-    bulkOperationRunQuery(query: $query) {
+    bulkOperationRunQuery(query: $query, groupObjects: true) {
       bulkOperation { id status }
       userErrors { field message }
     }
@@ -45,9 +45,9 @@ const { data } = await response.json();
 if (data.bulkOperationRunQuery.userErrors.length) throw new Error(JSON.stringify(data.bulkOperationRunQuery.userErrors));
 ```
 
-Subscribe to `bulk_operations/finish` and poll as a fallback. In the examples, `waitForBulk(id)` is your poller. Read `id status url objectCount` with `bulkOperation(id:)` on API version 2026-01 and later or `currentBulkOperation` on older versions. Wait for a terminal status, check the operation ID against the one you started for that store and fail on timeout or mismatch. The result URL expires after a week. Shopify stops an operation that runs longer than 10 days.
+Subscribe to `bulk_operations/finish` and poll as a fallback. In the examples, `waitForBulk(id)` is your poller. Read `id status url objectCount completedAt` with `bulkOperation(id:)` on API version 2026-01 and later or `currentBulkOperation` on older versions. Wait for a terminal status, check the operation ID against the one you started for that store and fail on timeout or mismatch. The result URL expires after a week. Shopify stops an operation that runs longer than 10 days.
 
-Each line of the file is one node. Nested nodes come on their own lines after their parent, with a `__parentId`:
+The order reader needs each order followed by all its line items. Request `groupObjects: true` explicitly. [Shopify changed the default to false in 2026-01](https://shopify.dev/changelog/posts/bulk-operations-group-objects-default-changed-to-false). Grouping can slow the operation. If you leave grouping off, stage the nodes and join on `__parentId` before applying any order. With grouping on, a result looks like this:
 
 ```jsonl
 {"id":"gid://shopify/Order/5123456789","createdAt":"2026-11-07T09:00:00Z","updatedAt":"2026-11-08T10:00:05Z","displayFinancialStatus":"PAID","totalPriceSet":{"shopMoney":{"amount":"12.50"}}}
@@ -58,12 +58,18 @@ Share this reader across the backfill, reconciliation and delete sweep. Shopify 
 
 ```typescript
 // in app/shopify/bulkNodes.server.ts
+import { createReadStream, createWriteStream } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pipeline } from "node:stream/promises";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 
-type Result = { status: string; url: string | null; objectCount: string };
+type Result = { id: string; status: string; url: string | null; objectCount: string; completedAt: string | null };
 
-export async function* bulkNodes(result: Result) {
+export async function* bulkNodes(result: Result, expectedId: string) {
+  if (!expectedId || result.id !== expectedId) throw new Error("Wrong Shopify bulk operation");
   if (result.status !== "COMPLETED" || !/^\d+$/.test(result.objectCount)) {
     throw new Error("Incomplete Shopify bulk operation");
   }
@@ -85,15 +91,51 @@ export async function* bulkNodes(result: Result) {
 }
 ```
 
-Import `bulkNodes` in each job. Finish the entire loop before saving a checkpoint or deleting anything. A failed stream can leave some upserts committed, so retry the same window with idempotent writes.
+For orders, first stream the download into private temporary storage. Wait for validation to finish before applying any replacements. This Node example needs space for one uncompressed result. On a host without that space, stage in a private bucket or database keyed by store and operation ID. Clear failed or abandoned staging data.
+
+```typescript
+// in app/shopify/bulkNodes.server.ts
+// Append to the reader above.
+import type { OrderNode, ItemNode } from "./orderFromGraphql.server";
+export async function* bulkOrders(result: Result, expectedId: string) {
+  const dir = await mkdtemp(join(tmpdir(), "shopify-orders-"));
+  const path = join(dir, "orders.ndjson");
+  try {
+    async function* checkedLines() {
+      let parentId: string | undefined;
+      for await (const node of bulkNodes(result, expectedId)) {
+        if (/^gid:\/\/shopify\/Order\/\d+$/.test(node.id) && !node.__parentId) parentId = node.id;
+        else if (!parentId || node.__parentId !== parentId || !/^gid:\/\/shopify\/LineItem\/\d+$/.test(node.id)) {
+          throw new Error("Unexpected node or ungrouped order data");
+        }
+        yield JSON.stringify(node) + "\n";
+      }
+    }
+    await pipeline(checkedLines(), createWriteStream(path, { mode: 0o600 }));
+    let order: (OrderNode & { items: ItemNode[] }) | undefined;
+    for await (const line of createInterface({ input: createReadStream(path), crlfDelay: Infinity })) {
+      const node = JSON.parse(line);
+      if (node.__parentId) order!.items.push(node);
+      else {
+        if (order) yield order;
+        order = { ...node, items: [] };
+      }
+    }
+    if (order) yield order;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+```
+
+Use the order and item types from the converter below. Apply each complete order in one shop-scoped transaction. If the operation fails, repeat the window using the same conditional writes.
 
 ```typescript
 // in app/jobs/backfill.server.ts
-const result = await waitForBulk(data.bulkOperationRunQuery.bulkOperation.id);
-for await (const node of bulkNodes(result)) {
-  const id = BigInt(node.id.split("/").pop());
-  if (node.__parentId) await upsertLineItem(shopId, BigInt(node.__parentId.split("/").pop()), id, node);
-  else await handleOrderUpdated(shopId, orderFromGraphql(node), { source: "backfill" });
+const operationId = data.bulkOperationRunQuery.bulkOperation.id;
+const result = await waitForBulk(operationId);
+for await (const node of bulkOrders(result, operationId)) {
+  await handleOrderUpdated(shopId, orderFromGraphql(node, node.items), { source: "backfill" });
 }
 ```
 
@@ -101,7 +143,8 @@ for await (const node of bulkNodes(result)) {
 
 ```typescript
 // in app/shopify/orderFromGraphql.server.ts
-type OrderNode = {
+export type ItemNode = { id: string; quantity: number; sku: string | null };
+export type OrderNode = {
   id: string;
   createdAt: string;
   updatedAt: string;
@@ -110,9 +153,15 @@ type OrderNode = {
 };
 
 // Add a line for each field you kept, and select it in both queries
-export function orderFromGraphql(node: OrderNode) {
+export function orderFromGraphql(node: OrderNode, items?: ItemNode[]) {
   return {
     id: node.id.split("/").pop()!, // gid://shopify/Order/5123456789
+    line_items: items?.map((item) => {
+      if (!/^gid:\/\/shopify\/LineItem\/\d+$/.test(item.id) || !Number.isInteger(item.quantity)) {
+        throw new Error("Invalid order line item");
+      }
+      return { id: item.id.split("/").pop()!, quantity: item.quantity, sku: item.sku };
+    }),
     created_at: node.createdAt,
     updated_at: node.updatedAt,
     total_price: node.totalPriceSet.shopMoney.amount,
@@ -120,6 +169,8 @@ export function orderFromGraphql(node: OrderNode) {
   };
 }
 ```
+
+This example keeps [`quantity`](https://shopify.dev/docs/api/admin-graphql/latest/objects/LineItem), including refunded and removed units. Select and store `currentQuantity` separately if your app needs the remaining units. Only a complete list can replace the stored children.
 
 Limits to plan around:
 
@@ -131,50 +182,89 @@ Limits to plan around:
 
 ## Reconcile on a schedule
 
-For each store, capture `until` at the start of the run and use the previous successful checkpoint as `lastRunAt`. At cutover, start from that store's backfill start and set `cutover: true` for this job and held deliveries. This activates the [payment checks](shopify-webhooks.md#do-work-only-when-a-field-you-care-about-changed). Use `false` for normal scheduled runs.
+For each store, capture `until` at the start of the run and use the previous successful checkpoint as `lastRunAt`. At cutover, start from that store's backfill start and set `cutover: true` for this job and held deliveries. This activates the [payment checks](shopify-webhooks.md#do-work-only-when-a-field-you-care-about-changed). Use `false` for normal scheduled runs. Reuse the [pacing helper](#pace-calls-to-each-store) for high-volume stores and retry throttled windows.
 
-Shopify [limits pagination to 25,000 objects](https://shopify.dev/docs/api/usage/pagination-graphql#pagination-limits). If a window reaches the limit, replay the **whole bounded window** as a bulk query, even if the page says there are no more results. The same upsert and payment checks make the overlap safe. Use the bulk path directly for known large windows. Reuse `START_BULK_QUERY`, `waitForBulk` and `bulkNodes` from the backfill.
+Shopify [limits pagination to 25,000 objects](https://shopify.dev/docs/api/usage/pagination-graphql#pagination-limits). If a window reaches the limit, replay the **whole bounded window** as a bulk query, even if the page says there are no more results. The same upsert and payment checks make the overlap safe. Use the bulk path directly for known large windows. Reuse `START_BULK_QUERY`, `waitForBulk` and `bulkOrders` from the backfill. Set `useBulk` for large stores or when the page checks below request it. Use the same window bounds on retry. The smaller order page leaves room in the GraphQL cost budget for each order's first ten line items. Fetch any remaining pages before opening the database transaction.
 
 ```typescript
 // in app/jobs/reconcile.server.ts
 const fields = "id createdAt updatedAt displayFinancialStatus totalPriceSet { shopMoney { amount } }";
+const itemFields = "id quantity sku";
 const RECONCILE_ORDERS = `#graphql
   query ReconcileOrders($query: String!, $after: String) {
-    orders(first: 250, after: $after, query: $query, sortKey: UPDATED_AT) {
-      nodes { ${fields} }
+    orders(first: 25, after: $after, query: $query, sortKey: UPDATED_AT) {
+      nodes { ${fields} lineItems(first: 10) { nodes { ${itemFields} } pageInfo { hasNextPage endCursor } } }
       pageInfo { hasNextPage endCursor }
+    }
+  }`;
+const MORE_ITEMS = `#graphql
+  query MoreItems($id: ID!, $after: String!) {
+    order(id: $id) {
+      updatedAt
+      lineItems(first: 250, after: $after) { nodes { ${itemFields} } pageInfo { hasNextPage endCursor } }
     }
   }`;
 
 const since = new Date(lastRunAt.getTime() - 60 * 60 * 1000).toISOString();
 const filter = `updated_at:>='${since}' updated_at:<'${until.toISOString()}'`;
-const applyOrder = (node: Parameters<typeof orderFromGraphql>[0]) =>
-  handleOrderUpdated(shopId, orderFromGraphql(node), { source: "reconciliation", cutover });
+const applyOrder = (node: OrderNode, items: ItemNode[]) =>
+  handleOrderUpdated(shopId, orderFromGraphql(node, items), { source: "reconciliation", cutover });
 
 let after: string | null = null;
 let seen = 0;
-do {
+let bulk = useBulk;
+while (!bulk) {
   const response = await admin.graphql(RECONCILE_ORDERS, { variables: { query: filter, after } });
-  const { data } = await response.json();
+  const { data, errors } = await response.json();
+  if (errors?.length) throw new Error("Incomplete order page");
   const { nodes, pageInfo } = data.orders;
   seen += nodes.length;
   if (seen >= 25_000) {
-    const query = `{ orders(query: ${JSON.stringify(filter)}) { edges { node { ${fields} } } } }`;
-    const start = await admin.graphql(START_BULK_QUERY, { variables: { query } });
-    const { bulkOperation, userErrors } = (await start.json()).data.bulkOperationRunQuery;
-    if (userErrors.length) throw new Error(JSON.stringify(userErrors));
-    const result = await waitForBulk(bulkOperation.id);
-    for await (const node of bulkNodes(result)) await applyOrder(node);
+    bulk = true;
     break;
   }
-  for (const node of nodes) await applyOrder(node);
-  if (pageInfo.hasNextPage && !pageInfo.endCursor) throw new Error("Missing order cursor");
-  after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
-} while (after);
+  for (const node of nodes) {
+    let page = node.lineItems;
+    const items: ItemNode[] = [...page.nodes];
+    const cursors = new Set<string>();
+    while (page.pageInfo.hasNextPage) {
+      const cursor = page.pageInfo.endCursor;
+      if (!cursor || cursors.has(cursor)) throw new Error("Invalid line item cursor");
+      cursors.add(cursor);
+      const next = await admin.graphql(MORE_ITEMS, { variables: { id: node.id, after: cursor } });
+      const body = await next.json();
+      const current = body.data?.order;
+      if (body.errors?.length || !current || current.updatedAt !== node.updatedAt) {
+        throw new Error("Order changed or line items unavailable. Retry this window.");
+      }
+      page = current.lineItems;
+      items.push(...page.nodes);
+      if (items.length >= 25_000) break;
+    }
+    if (items.length >= 25_000) {
+      bulk = true;
+      break;
+    }
+    await applyOrder(node, items);
+  }
+  if (bulk || !pageInfo.hasNextPage) break;
+  if (!pageInfo.endCursor || after === pageInfo.endCursor) throw new Error("Invalid order cursor");
+  after = pageInfo.endCursor;
+}
+if (bulk) {
+  const query = `{ orders(query: ${JSON.stringify(filter)}) { edges { node {
+    ${fields} lineItems { edges { node { ${itemFields} } } }
+  } } } }`;
+  const start = await admin.graphql(START_BULK_QUERY, { variables: { query } });
+  const { bulkOperation, userErrors } = (await start.json()).data.bulkOperationRunQuery;
+  if (userErrors.length) throw new Error(JSON.stringify(userErrors));
+  const result = await waitForBulk(bulkOperation.id);
+  for await (const node of bulkOrders(result, bulkOperation.id)) await applyOrder(node, node.items);
+}
 await saveCheckpoint(shopId, until);
 ```
 
-Run only one window at a time per store and model. Save the upper bound only after **all** writes succeed. On a throttle, failed query or incomplete download, retry from the old checkpoint. If bulk operations are unavailable, split the window and finish each part before advancing. A single timestamp with too many orders still needs a bulk query.
+Only pass a fully read child list to the [transactional order handler](shopify-webhooks.md#do-work-only-when-a-field-you-care-about-changed). Run only one window at a time per store and model. Save the upper bound only after **all** writes succeed. On a throttle, failed query or incomplete download, retry from the old checkpoint. If bulk operations are unavailable, split the window and finish each part before advancing. A single timestamp with too many orders still needs a bulk query.
 
 Gadget ran the whole model action for each record its reconciliation found, `onSuccess` included, with `trigger.type` set to `shopify_webhook_reconciliation`. A reconciliation that only upserts rows repairs the data and nothing else: an `orders/updated` webhook Shopify never delivered leaves the order correct a day later, and the "order paid" email it should have caused is never sent. So call the ported action, and have it pick the reconciliation upsert when `source` says so. Skip the work when the upsert wrote no row, or every nightly run repeats the side effects for records that didn't change. That decision comes from the write, so put the work in the outbox in the same transaction, as in [shopify-webhooks.md](shopify-webhooks.md#do-work-only-when-a-field-you-care-about-changed), for the reason in [Queue jobs that depend on a change](https://docs.gadget.dev/guides/moving-to-another-platform#queue-jobs-that-depend-on-a-change). A queue call after the commit that fails is lost: the reconciliation's retry upserts the same order, writes no row, and skips it.
 
@@ -227,7 +317,6 @@ export async function deleteMissing(
     );
     // a list that's missing records, such as from a filter or a failed bulk operation, deletes real rows: stop and look
     if (rows.length > maxDeletes) {
-      await client.query("rollback");
       throw new Error(`would delete ${rows.length} rows from ${table} for shop ${shopId}, over maxDeletes ${maxDeletes}; check the list is complete before raising it`);
     }
     await client.query("commit");
@@ -245,7 +334,7 @@ export async function deleteMissing(
 
 Use Shopify's creation time for the order window. Both the backfill and reconciliation select `createdAt`, and the webhook carries `created_at`. The [order upserts](shopify-webhooks.md#ignore-stale-payloads) save that value in `shopify_created_at`. If older imports left this column empty, backfill it before sweeping. The time your app inserted an order can be much later than Shopify's creation time. The window check preserves rows with unknown creation times.
 
-The list is a bulk query with only `id`. This example is for orders:
+The order list requests only `id`. For a store with limited history, use a conservative 59-day window measured back from [completion](https://shopify.dev/docs/api/admin-graphql/latest/objects/BulkOperation). Shopify's default [60-day access window](https://shopify.dev/docs/api/admin-graphql/latest/objects/Order) can move while the query runs. Separately, protect rows changed since the operation started. If an empty list would remove records, the example rolls back. Check the scope and candidate IDs before rerunning with an explicit limit.
 
 ```typescript
 // in app/jobs/sweepDeletedOrders.server.ts
@@ -263,21 +352,28 @@ if (data.bulkOperationRunQuery.userErrors.length) throw new Error(JSON.stringify
 // Shopify's clock, which also sets the updated_at values stored in shopify_updated_at
 const listStartedAt = new Date(data.bulkOperationRunQuery.bulkOperation.createdAt);
 
-const result = await waitForBulk(data.bulkOperationRunQuery.bulkOperation.id);
+const operationId = data.bulkOperationRunQuery.bulkOperation.id;
+const result = await waitForBulk(operationId);
 const currentIds = new Set<bigint>();
-for await (const node of bulkNodes(result)) {
+for await (const node of bulkNodes(result, operationId)) {
   if (!/^gid:\/\/shopify\/Order\/\d+$/.test(node.id)) throw new Error("Unexpected order ID");
   currentIds.add(BigInt(node.id.split("/").pop()));
 }
 if (BigInt(currentIds.size) !== BigInt(result.objectCount)) throw new Error("Duplicate order IDs");
 
+const completed = Date.parse(result.completedAt ?? "");
+if (!Number.isFinite(completed) || !(completed >= listStartedAt.getTime())) {
+  throw new Error("Missing or inconsistent operation times");
+}
 const deleted = await deleteMissing(pool, {
   shopId,
   table: "shopify_order",
   currentIds,
   listStartedAt,
   // Set hasReadAllOrders from this installation's grants. If unsure, keep the 59-day window.
-  createdSince: hasReadAllOrders ? undefined : new Date(listStartedAt.getTime() - 59 * 24 * 60 * 60 * 1000),
+  createdSince: hasReadAllOrders ? undefined : new Date(completed - 59 * 24 * 60 * 60 * 1000),
+  // If the list is empty, roll back any proposed deletions until reviewed.
+  maxDeletes: currentIds.size === 0 ? 0 : 100,
 });
 console.log(`deleted ${deleted.length} orders from shop ${shopId}`, deleted.map(String));
 ```

@@ -12,7 +12,7 @@ before(async () => {
   ({ admin } = await scratchDatabase("gadget_migration_webhooks_test"));
   await admin.query(`
     create table shopify_order (id bigint primary key, shop_id bigint not null, total_price numeric, financial_status text, shopify_updated_at timestamptz, shopify_created_at timestamptz);
-    create table shopify_order_line_item (id bigint primary key, order_id bigint not null references shopify_order (id) on delete cascade);
+    create table shopify_order_line_item (id bigint primary key, shop_id bigint not null default 1, order_id bigint not null references shopify_order (id) on delete cascade, quantity int, sku text);
   `);
   await admin.query(sql("shopify-webhooks.md", "db/migrations/processed_webhook.sql"));
   await admin.query(sql("shopify-webhooks.md", "db/migrations/order_paid_work.sql"));
@@ -150,6 +150,7 @@ describe("shopify-webhooks.md", { skip }, () => {
       const loop = sql("shopify-sync.md", "app/jobs/reconcile.server.ts");
       const { reconcile } = await importBlock(`
         export async function reconcile(admin, shopId, lastRunAt, handleOrderUpdated, orderFromGraphql, cutover = false) {
+          const useBulk = false;
           const until = new Date("2026-11-08T11:00:00Z");
           const saveCheckpoint = async () => {};
           ${loop}
@@ -166,6 +167,7 @@ describe("shopify-webhooks.md", { skip }, () => {
       const node = {
         id: "gid://shopify/Order/23", createdAt, updatedAt, displayFinancialStatus: "PAID",
         totalPriceSet: { shopMoney: { amount: pending.total_price } },
+        lineItems: { nodes: [], pageInfo: { hasNextPage: false } },
       };
       const shopify = {
         graphql: async (query: string) => {
@@ -199,6 +201,70 @@ describe("shopify-webhooks.md", { skip }, () => {
       for (const id of [71, 72, 73, 73]) await admin.query(release, [1, id]);
       await tick();
       assert.deepEqual(queued.map((job) => job.data.orderId), ["72", "73"]);
+    });
+
+    it("retains a held delivery's cutover decision across serialization and a retry", async () => {
+      const source = blocks("shopify-webhooks.md", "app/routes/webhooks.orders.updated.tsx")[0]
+        .replace(/^import .+$/gm, "").replace("export const action", "const action");
+      const { receive, processJob } = await importBlock(`
+        export async function receive(authenticate, webhookQueue, process) {
+          ${source}
+          return action({ request: {} });
+        }
+        export async function processJob(delivery, withShop, handleOrderUpdated, pool, shopId) {
+          ${sql("shopify-webhooks.md", "app/jobs/processWebhook.server.ts")}
+        }`);
+      const withShop = async (pool: pg.Pool, _shop: number, fn: Function) => {
+        const client = await pool.connect();
+        try {
+          await client.query("begin");
+          await fn(client);
+          await client.query("commit");
+        } catch (error) {
+          await client.query("rollback");
+          throw error;
+        } finally {
+          client.release();
+        }
+      };
+      const writeOrder = async (shop: number, row: Payload, options: any) =>
+        changedField(options.client, shop, row, options.source, options.cutover, webhookUpsert(), reconcileUpsert());
+      for (const [id, phase, status] of [[81, "true", "review"], [82, "false", "queued"], [83, undefined, "review"]] as const) {
+        const payload = { id, total_price: "10", financial_status: "paid", updated_at: "2026-11-01T10:00:00Z" };
+        const fixture = { shop: "shop.myshopify.com", webhookId: `delivery-${id}`, topic: "ORDERS_UPDATED", payload };
+        let job: any;
+        await receive({ webhook: async () => fixture }, { add: (_: string, data: any) => { job = JSON.parse(JSON.stringify(data)); } }, { env: { SHOPIFY_CUTOVER: phase } });
+        assert.equal(job.webhookId, fixture.webhookId);
+        const fail = async (...args: Parameters<typeof writeOrder>) => {
+          await writeOrder(...args);
+          throw new Error("interrupted");
+        };
+        await assert.rejects(processJob(job, withShop, fail, admin, 1), /interrupted/);
+        assert.equal(await stored(id), undefined);
+        for (let run = 0; run < 2; run++) await processJob(job, withShop, writeOrder, admin, 1);
+        const result = await admin.query("select status from order_paid_work where shop_id = 1 and order_id = $1", [id]);
+        assert.equal(result.rows[0].status, status);
+      }
+      assert.equal(await waiting(), 1);
+    });
+
+    it("repairs child-only changes, keeps newer items and rolls back on child failure", async () => {
+      const order = { id: 91, total_price: "15", financial_status: "pending", updated_at: "2026-11-03T10:30:00Z" };
+      const item = (id: number, quantity: number) => ({ id, quantity, sku: "sku" });
+      const apply = (fields: object) => handleOrderUpdated(1, { ...order, ...fields }, { source: "reconciliation" });
+      const rows = async () => (await admin.query("select id::int, quantity from shopify_order_line_item where order_id=91 order by id")).rows;
+      await apply({ line_items: [item(111, 1), item(112, 2)] });
+      await apply({ line_items: [item(111, 3), item(113, 4)] });
+      await apply({ updated_at: "2026-11-02T10:00:00Z", line_items: [] });
+      await apply({});
+      const expected = [{ id: 111, quantity: 3 }, { id: 113, quantity: 4 }];
+      assert.deepEqual(await rows(), expected);
+      await assert.rejects(apply({ financial_status: "paid", line_items: [item(111, 8), item(111, 9)] }), /Duplicate line item/);
+      assert.equal((await stored(91)).financial_status, "pending");
+      assert.equal(await waiting(), 0);
+      assert.deepEqual(await rows(), expected);
+      await apply({ line_items: [] });
+      assert.deepEqual(await rows(), []);
     });
 
     it("carries Shopify creation times through the order writes into the 59-day delete sweep", async () => {

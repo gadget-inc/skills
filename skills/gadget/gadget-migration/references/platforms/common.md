@@ -132,7 +132,7 @@ import { handleWebhook } from "./services/webhooks.server";
 const connection = workerConnection();
 const workers = [
   new Worker("external", async (job) => await notifyExternalSystem(job.data.orderId), { connection, concurrency: 10 }),
-  // job.data is the { shop, topic, payload } that the webhook route added
+  // job.data is the { shop, topic, payload, webhookId, cutover } that the webhook route added
   new Worker("webhooks", async (job) => await handleWebhook(job.data), { connection, concurrency: 10 }),
   new Worker("scheduled", async (job) => await runScheduledJob(job.name), { connection, concurrency: 1 }),
 ];
@@ -168,7 +168,7 @@ process.once("SIGTERM", async () => {
 });
 ```
 
-The files under `app/services/` are your own code. `notifyExternalSystem(orderId)` stands for any background action, and `handleWebhook({ shop, topic, payload })` does a webhook's work, which the route in [shopify-webhooks.md](../shopify-webhooks.md#respond-within-5-seconds) queues. `runScheduledJob(name)` calls the function for that job, such as `pruneAuditLogs` in [background-jobs.md](../background-jobs.md#scheduled-actions).
+The files under `app/services/` are your own code. `notifyExternalSystem(orderId)` stands for any background action, and `handleWebhook({ shop, topic, payload, webhookId, cutover })` does a webhook's work, which the route in [shopify-webhooks.md](../shopify-webhooks.md#respond-within-5-seconds) queues. `runScheduledJob(name)` calls the function for that job, such as `pruneAuditLogs` in [background-jobs.md](../background-jobs.md#scheduled-actions).
 
 Both handlers listen for `SIGTERM`, which Fly.io sends only with `kill_signal = "SIGTERM"` ([fly-io.md](fly-io.md)).
 

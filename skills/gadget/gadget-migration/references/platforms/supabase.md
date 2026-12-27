@@ -66,7 +66,7 @@ order by c.relname;
 | `succeeded` and `1 row` in `cron.job_run_details` while nothing happened | `net.http_post` only queues the request. `net._http_response` has `Could not connect to server` | Queue a pgmq message instead ([Replace scheduled actions](https://docs.gadget.dev/guides/moving-to-another-platform/supabase#replace-scheduled-actions)) |
 | A message with `read_ct` 2 while its first run is still going | Its visibility timeout ended mid-job | Renew it while the job runs, as the worker below does |
 | `Direct deletion from storage tables is not allowed. Use the Storage API instead.` | SQL against `storage.objects` | `storage.from(bucket).remove([path])` |
-| `ID must conform to the uuid v4 format` | A Gadget id passed as `id` to `createUser` | Put it in `app_metadata.gadget_id` |
+| `ID must conform to the uuid v4 format` | A Gadget id passed as `id` to `createUser` | Let Supabase generate the UUID. Store the mapped destination ID in `app_metadata.app_user_id` |
 | `Email not confirmed` | Imported without `email_confirm` | `email_confirm: user.emailVerified`, which Gadget's sign-in already required |
 | `Invalid login credentials` for an imported user with the right password | The hash went in `password`, so it became the password | `password_hash` |
 | `Error creating user` (500) | `password_hash` isn't a bcrypt hash, such as the whole `password` object | `user.password?.hash` |
@@ -271,7 +271,7 @@ process.on("SIGINT", () => void shutdown("SIGINT"));
 
 ### Check the user import
 
-Run the guide's [import script](https://docs.gadget.dev/guides/moving-to-another-platform/supabase#move-app-users-and-sessions) once, after writes to Gadget stop, as in the "Cutover without Shopify" section of [non-shopify-apps.md](../non-shopify-apps.md#cutover-without-shopify), then this. The import writes each user's `gadget_id` and roles into `app_metadata`, which the policies read. A second run skips users who exist, so a user imported earlier keeps that export's password hash and roles, and `updateUserById` with a new `password_hash` doesn't change the password either. Delete users you imported to test before the final run. This script finds exported users with no Supabase user, users Gadget had verified who can't sign in, and signs one user in with the publishable key, the way the browser will:
+After writes stop, run the [user import](https://docs.gadget.dev/guides/moving-to-another-platform/supabase#import-your-users) and use the same `user-ids.ndjson` mapping here. For every user, compare the exported email with the Supabase account carrying the mapped `app_metadata.app_user_id`. Check that a known account can sign in and its token carries the expected destination ID. Verify access with two users whose original and destination IDs differ. Test a new sign-up too. The [owner policy](https://docs.gadget.dev/guides/moving-to-another-platform/supabase#policies-for-the-data-api) and imported foreign keys must use the same IDs. Check roles separately. Resolve stale accounts or missing mappings before switching traffic.
 
 ```typescript
 // in scripts/verify-users.ts
@@ -282,22 +282,41 @@ import { createClient } from "@supabase/supabase-js";
 const options = { auth: { persistSession: false } };
 const admin = createClient(process.env.SUPABASE_URL!, process.env.SUPABASE_SECRET_KEY!, options);
 const exported = readFileSync("user.ndjson", "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
-const imported = new Map<string, boolean>(); // gadget_id -> email confirmed
+const ids = new Map<string, string>(
+  readFileSync("user-ids.ndjson", "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
+);
+const imported = new Map<string, { email?: string; confirmed: boolean }>();
 for (let page = 1; ; page++) {
   const { data, error } = await admin.auth.admin.listUsers({ page, perPage: 1000 });
   if (error) throw error;
-  for (const u of data.users) if (u.app_metadata.gadget_id) imported.set(String(u.app_metadata.gadget_id), Boolean(u.email_confirmed_at));
+  for (const u of data.users) {
+    if (u.app_metadata.app_user_id == null) continue;
+    const id = String(u.app_metadata.app_user_id);
+    if (imported.has(id)) throw new Error(`Duplicate destination ID ${id}`);
+    imported.set(id, { email: u.email?.toLowerCase(), confirmed: Boolean(u.email_confirmed_at) });
+  }
   if (data.users.length < 1000) break;
 }
-const missing = exported.filter((u) => !imported.has(String(u.id))).map((u) => u.id);
-const unconfirmed = exported.filter((u) => u.emailVerified && imported.get(String(u.id)) === false).map((u) => u.id);
+const missing: string[] = [];
+const unconfirmed: string[] = [];
+for (const user of exported) {
+  const appUserId = ids.get(String(user.id));
+  if (!appUserId) throw new Error(`No destination ID for Gadget user ${user.id}`);
+  const account = imported.get(appUserId);
+  if (!account) missing.push(user.id);
+  else if (!account.email || account.email !== user.email.toLowerCase()) throw new Error(`Wrong user for destination ID ${appUserId}`);
+  else if (user.emailVerified && !account.confirmed) unconfirmed.push(user.id);
+}
 console.log(`${exported.length} exported, ${missing.length} missing, ${unconfirmed.length} verified in Gadget but unconfirmed here`);
 if (missing.length) console.log(`missing: ${missing.slice(0, 50).join(", ")}`);
 const browser = createClient(process.env.SUPABASE_URL!, process.env.SUPABASE_PUBLISHABLE_KEY!, options);
 const { data, error } = await browser.auth.signInWithPassword({ email: process.env.VERIFY_EMAIL!, password: process.env.VERIFY_PASSWORD! });
 if (error) throw new Error(`sign-in failed: ${error.code} ${error.message}`);
 const claims = JSON.parse(Buffer.from(data.session.access_token.split(".")[1], "base64url").toString());
-console.log(`signed in; the token carries gadget_id ${claims.app_metadata?.gadget_id}`);
+const sample = exported.find((user) => user.email.toLowerCase() === process.env.VERIFY_EMAIL!.toLowerCase());
+const expected = sample && ids.get(String(sample.id));
+if (!expected || String(claims.app_metadata?.app_user_id) !== expected) throw new Error("Unexpected app_user_id");
+console.log(`Signed in with app_user_id ${expected}`);
 process.exit(missing.length || unconfirmed.length ? 1 : 0);
 ```
 

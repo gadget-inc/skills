@@ -15,7 +15,7 @@ import { sql, testDir, writeBlocks } from "./helpers.ts";
 const { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, SUPABASE_SECRET_KEY, SUPABASE_DB_URL, SUPABASE_POOLER_URL } = process.env;
 const skip = !(SUPABASE_URL && SUPABASE_PUBLISHABLE_KEY && SUPABASE_SECRET_KEY && SUPABASE_DB_URL && SUPABASE_POOLER_URL) && "set SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, SUPABASE_SECRET_KEY, SUPABASE_DB_URL, and SUPABASE_POOLER_URL from a local stack";
 const dir = join(testDir, ".typecheck/run-stack");
-const run = Date.now().toString(36);
+const run = Date.now().toString();
 let admin: pg.Pool;
 let hash: string;
 
@@ -79,19 +79,21 @@ describe("supabase.md on the local Supabase stack", () => {
     const supabase = createClient(SUPABASE_URL!, SUPABASE_SECRET_KEY!, options);
     const user = (n: number) => ({ id: `${run}${n}`, email: `${run}-${n}@example.com`, emailVerified: true });
     writeFileSync(join(dir, "user.ndjson"), [user(1), user(2), user(3)].map((u) => JSON.stringify(u)).join("\n") + "\n");
+    const dest = (n: number) => `${run}9${n}`;
+    writeFileSync(join(dir, "user-ids.ndjson"), [1, 2, 3].map((n) => JSON.stringify([user(n).id, dest(n)])).join("\n") + "\n");
     // 1 imported as the guide's script does, 2 without email_confirm, 3 not at all
-    assert.equal((await supabase.auth.admin.createUser({ email: user(1).email, password_hash: hash, email_confirm: true, app_metadata: { gadget_id: user(1).id } })).error, null);
-    const second = await supabase.auth.admin.createUser({ email: user(2).email, password_hash: hash, app_metadata: { gadget_id: user(2).id } });
+    assert.equal((await supabase.auth.admin.createUser({ email: user(1).email, password_hash: hash, email_confirm: true, app_metadata: { app_user_id: dest(1) } })).error, null);
+    const second = await supabase.auth.admin.createUser({ email: user(2).email, password_hash: hash, app_metadata: { app_user_id: dest(2) } });
     const env = { SUPABASE_URL: SUPABASE_URL!, SUPABASE_SECRET_KEY: SUPABASE_SECRET_KEY!, SUPABASE_PUBLISHABLE_KEY: SUPABASE_PUBLISHABLE_KEY!, VERIFY_EMAIL: user(1).email, VERIFY_PASSWORD: "correct horse" };
 
     const first = runScript("scripts/verify-users.ts", env);
     assert.equal(first.code, 1, first.stderr);
     assert.match(first.stdout, /3 exported, 1 missing, 1 verified in Gadget but unconfirmed here/);
     assert.match(first.stdout, new RegExp(`missing: ${user(3).id}`));
-    assert.match(first.stdout, new RegExp(`signed in; the token carries gadget_id ${user(1).id}`));
+    assert.match(first.stdout, new RegExp(`Signed in with app_user_id ${dest(1)}`));
 
     await supabase.auth.admin.updateUserById(second.data.user!.id, { email_confirm: true });
-    await supabase.auth.admin.createUser({ email: user(3).email, password_hash: hash, email_confirm: true, app_metadata: { gadget_id: user(3).id } });
+    await supabase.auth.admin.createUser({ email: user(3).email, password_hash: hash, email_confirm: true, app_metadata: { app_user_id: dest(3) } });
     const fixed = runScript("scripts/verify-users.ts", env);
     assert.equal(fixed.code, 0, fixed.stdout + fixed.stderr);
     assert.match(fixed.stdout, /3 exported, 0 missing, 0 verified in Gadget but unconfirmed here/);

@@ -27,9 +27,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
   await webhookQueue.add(
     topic,
-    { shop, topic, payload },
+    { shop, topic, payload, webhookId, cutover: process.env.SHOPIFY_CUTOVER !== "false" },
     {
-      // drops a second delivery of the same webhook for 24 hours. The worker reads the id from job.deduplicationId
+      // drops a second delivery of the same webhook for 24 hours. The worker reads the id from job.data.webhookId
       deduplication: { id: webhookId, ttl: 24 * 60 * 60 * 1000 },
       // 10 attempts starting 2 seconds apart and doubling, like Gadget's webhook retries
       attempts: 10,
@@ -40,7 +40,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 };
 ```
 
-`webhookQueue` is a BullMQ queue named `webhooks`, exported from `app/queues.server.ts` ([platforms/common.md](platforms/common.md#run-a-bullmq-worker-that-drains-on-deploy) has that file and the worker's). Its Redis connection needs `enableOfflineQueue: false` and `maxRetriesPerRequest: 1`, so `add` fails at once while Redis is down, the route answers 500, and Shopify sends the webhook again. With the worker's `maxRetriesPerRequest: null`, the route waits for Redis past the 5 seconds. The worker calls `handleWebhook(job.data)`, one function that picks the work by `topic`. The template spells the topic `ORDERS_UPDATED`, and Shopify's `X-Shopify-Topic` header spells it `orders/updated`.
+Set `SHOPIFY_CUTOVER=true` on webhook receivers before switching traffic. Keep it on until you have reconciled payments and drained deliveries from the switch. Then set it to `false` for new deliveries. For a staged move, read the flag for the authenticated store instead. Save the value in the job so retries keep it even after the setting changes. Treat a missing flag as a handoff delivery and review uncertain payments.
+
+`webhookQueue` is a BullMQ queue named `webhooks`, exported from `app/queues.server.ts` ([platforms/common.md](platforms/common.md#run-a-bullmq-worker-that-drains-on-deploy) has that file and the worker's). Its Redis connection needs `enableOfflineQueue: false` and `maxRetriesPerRequest: 1`, so `add` fails at once while Redis is down, the route answers 500, and Shopify sends the webhook again. With the worker's `maxRetriesPerRequest: null`, the route waits for Redis past the 5 seconds. The worker passes `job.data` to `handleWebhook`, one function that picks the work by `topic`. The template spells the topic `ORDERS_UPDATED`, and Shopify's `X-Shopify-Topic` header spells it `orders/updated`.
 
 `authenticate.webhook` can refresh a nearly expired access token before the route reaches `webhookQueue.add`. Test both outcomes with your installed library. With `@shopify/shopify-app-react-router` 4.0.8, a valid webhook can take either path.
 
@@ -105,15 +107,23 @@ create table processed_webhook (
 
 ```typescript
 // in app/jobs/processWebhook.server.ts
+// delivery is the saved job.data passed to handleWebhook.
+const { webhookId, payload, cutover } = delivery;
+if (!webhookId) throw new Error("Missing webhook ID");
 await withShop(pool, shopId, async (client) => {
   const { rowCount } = await client.query("insert into processed_webhook (webhook_id) values ($1) on conflict do nothing", [webhookId]);
   if (rowCount === 0) return; // already processed
 
-  await upsertOrder(client, shopId, payload);
+  // Pass the same transaction to the order write and its outbox entry.
+  await handleOrderUpdated(shopId, payload, {
+    source: "webhook",
+    cutover: cutover !== false,
+    client,
+  });
 });
 ```
 
-`webhookId` is `job.deduplicationId`, which the route set. Because the insert and the write commit together, a job that fails halfway leaves no record of the id, and the retry processes the webhook. Recording the id in its own statement first would make the retry skip a webhook that was never processed. Delete rows older than a week on a schedule.
+Run this block in the worker for order writes. Resolve `shopId` from `job.data.shop` and use the saved `webhookId`. For older queued BullMQ jobs that lack it, copy `job.deduplicationId` into the delivery first. Reject jobs with no ID. Because the insert and the write commit together, a job that fails halfway leaves no record of the id, and the retry processes the webhook. Recording the id in its own statement first would make the retry skip a webhook that was never processed. Delete rows older than a week on a schedule.
 
 `X-Shopify-Webhook-Id` identifies one delivery and stays the same across retries. Two subscriptions to the same topic get different webhook ids for the same change. They share `X-Shopify-Event-Id`, so use that if you subscribe twice and want one run.
 
@@ -168,7 +178,7 @@ where order_id = $1
   and not (id = any($2::bigint[]));
 ```
 
-Only prune when the payload includes the child array. A payload narrowed with `include_fields` that leaves out `line_items` says nothing about them.
+Only prune a verified complete array. For partial or omitted `line_items`, leave the field undefined and schedule a fresh read. An empty complete array removes every item. For reconciliation, fetch [every page](shopify-sync.md#reconcile-on-a-schedule) even when the parent fields look unchanged. Never prune on a stale order. The combined handler below uses the same delete with a shop filter and assumes `shopify_order_line_item` has `id`, `order_id`, `shop_id`, `quantity` and nullable `sku` columns.
 
 Handle the delete topics too, such as `orders/delete` and `products/delete`. Their payload is just `{ "id": ... }`. Give child tables a foreign key with `on delete cascade`, or delete the children in the same transaction.
 
@@ -188,7 +198,7 @@ create table order_paid_work (
 
 At the switch, keep accepting webhooks into a durable queue and hold the workers. After Gadget drains, import evidence from its job history or the service that sent the notification. Mark confirmed deliveries `handled` and confirmed unsent work `ready`. Leave uncertain keys absent. Keep this table private to workers and use the same shop policies as for orders.
 
-Pass `cutover: true` to `handleOrderUpdated(shopId, payload, { source, cutover })` for catch-up and deliveries received during the handoff, including retries. Persist that flag with queued work. Use `false` for normal traffic. Load the SQL statements above as `upsertOrderFromWebhook` and `upsertOrderFromReconciliation`. Run this block in a transaction scoped to the shop. Only a fresh read can repair a same-second change. A backfill writes the order without sending historical payment jobs.
+Use the supplied `client` when called inside the webhook transaction. For calls from sync jobs, open a shop-scoped transaction around the same block. Pass `cutover: true` to `handleOrderUpdated(shopId, payload, { source, cutover, client })` for catch-up and deliveries received during the handoff, including retries. Persist that flag with queued work. Use `false` for normal traffic. Load the SQL statements above as `upsertOrderFromWebhook` and `upsertOrderFromReconciliation`. Run this block in a transaction scoped to the shop. Only a fresh read can repair a same-second change. A backfill writes the order without sending historical payment jobs.
 
 ```typescript
 // in app/jobs/handleOrderUpdated.server.ts
@@ -197,8 +207,33 @@ const values = [orderId, shopId, payload.total_price, payload.financial_status, 
 const upsert = source === "reconciliation" ? upsertOrderFromReconciliation : upsertOrderFromWebhook;
 // orders/create and orders/updated can run at the same moment, and `for update` can't lock a row that isn't there yet
 await client.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`order:${orderId}`]);
-const before = await client.query("select financial_status from shopify_order where id = $1 for update", [orderId]);
+const before = await client.query(
+  "select financial_status, shopify_updated_at = $2::timestamptz as same_version from shopify_order where id = $1 for update",
+  [orderId, payload.updated_at]
+);
 const written = await client.query(upsert, values);
+// Reconciliation can repair children alone, even when no parent field changed.
+const current = written.rowCount === 1 || (source === "reconciliation" && before.rows[0]?.same_version);
+if (current && Array.isArray(payload.line_items)) {
+  const ids = [];
+  for (const item of payload.line_items) {
+    const saved = await client.query(
+      `insert into shopify_order_line_item (id, order_id, shop_id, quantity, sku)
+       values ($1, $2, $3, $4, $5)
+       on conflict (id) do update set quantity = excluded.quantity, sku = excluded.sku
+       where shopify_order_line_item.order_id = excluded.order_id
+         and shopify_order_line_item.shop_id = excluded.shop_id`,
+      [item.id, orderId, shopId, item.quantity, item.sku]
+    );
+    if (saved.rowCount !== 1) throw new Error("Line item belongs to a different order");
+    ids.push(item.id);
+  }
+  if (new Set(ids.map(String)).size !== ids.length) throw new Error("Duplicate line item");
+  await client.query(
+    "delete from shopify_order_line_item where order_id = $1 and shop_id = $2 and not (id = any($3::bigint[]))",
+    [orderId, shopId, ids]
+  );
+}
 const becamePaid = written.rowCount === 1 && payload.financial_status === "paid" && before.rows[0]?.financial_status !== "paid";
 if (source !== "backfill" && becamePaid) {
   // Unknown handoff work stays visible for review. Only a new claim can queue a job.
@@ -207,7 +242,7 @@ if (source !== "backfill" && becamePaid) {
      on conflict (shop_id, order_id) do update set status = 'queued'
        where order_paid_work.status = 'ready'
      returning status`,
-    [shopId, orderId, cutover ? "review" : "queued"]
+    [shopId, orderId, cutover === false ? "queued" : "review"]
   );
   if (claim.rows[0]?.status === "queued") {
     await client.query("insert into outbox (job_name, payload) values ('orderPaid', $1)", [{ shopId: String(shopId), orderId: String(orderId) }]);

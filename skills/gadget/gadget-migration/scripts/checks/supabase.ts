@@ -248,7 +248,7 @@ function policyFindings(repo: Repo, m: Migrations, tables: Map<string, TableStat
         file: s.file,
         line,
         message: `Policy ${policy[1]} reads user_metadata, which every signed-in user can change for themselves with supabase.auth.updateUser, so a user can grant themselves rows.`,
-        fix: "Read roles and ids from app_metadata, which only your server can change: (select auth.jwt()) -> 'app_metadata' ->> 'gadget_id'.",
+        fix: "Read roles and ids from app_metadata, which only your server can change: (select auth.jwt()) -> 'app_metadata' ->> 'app_user_id'.",
         docs: `${GUIDE}#policies-for-the-data-api`,
       });
     }
