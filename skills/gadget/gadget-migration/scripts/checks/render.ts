@@ -1,4 +1,5 @@
 // Checks for apps moving to Render. references/platforms/render.md explains each one.
+import { posix } from "node:path";
 import { DOCS, type CheckModule, type Finding, type Repo } from "./types.ts";
 import { keyLine, lineAt, lineOf, parseYaml } from "./read-config.ts";
 import { dockerfileCmd, dockerfilePath, expandScripts, prismaSchema, startOverrideFindings } from "./common.ts";
@@ -63,6 +64,56 @@ function startCommand(repo: Repo, r: Resource): { command: string; key?: string 
   return null;
 }
 
+// Each service runs package scripts from its own rootDir.
+function serviceRepo(repo: Repo, rootDir: string): Repo | null {
+  const pkg = posix.join(rootDir, "package.json");
+  if (pkg === "package.json") return repo;
+  try {
+    const scripts = repo.exists(pkg) ? JSON.parse(repo.read(pkg) ?? "{}")?.scripts : undefined;
+    return { ...repo, scripts: () => scripts ?? {} };
+  } catch {
+    // An unreadable package file shouldn't stop checks on the other services.
+    return null;
+  }
+}
+
+// An image, a build step or an install hook can supply a file that isn't in the checkout.
+function missingWorkerFile(repo: Repo, worker: Resource, command: string): string | null {
+  const { runtime, buildCommand, rootDir = "." } = worker.node;
+  if (runtime !== "node" || typeof rootDir !== "string") return null;
+  if (!/^(?:npm (?:ci|install)|pnpm install|yarn(?: install)?)(?:\s+--[\w=.-]+)*$/.test(String(buildCommand).trim())) return null;
+  const local = serviceRepo(repo, rootDir);
+  if (!local) return null;
+  const scripts = local.scripts();
+  if (Object.keys(scripts).some((key) => /^(pre|post)?(install|prepare|publish)$/.test(key))) return null;
+  const script = /^(npm|pnpm|yarn)\s+(?:run\s+)?([\w:.-]+)/.exec(command.trim());
+  if (script && scripts[`pre${script[2]}`]) return null;
+  const expanded = expandScripts(local, command);
+  const match = /^\(*node\s+(['"]?)([\w.-][\w./-]*\.[cm]?[jt]s)\1(?=[\s)]|$)/.exec(expanded.trim());
+  if (!match) return null;
+  const file = posix.join(rootDir, match[2]);
+  if (posix.isAbsolute(file) || file.startsWith("../") || /(^|\/)(build|dist|node_modules)\//.test(file)) return null;
+  return repo.exists(file) ? null : file;
+}
+
+// A separate pipeline may apply plain SQL. Flag a missing step for review only on
+// database-backed services with schema changes, and keep the Prisma check separate.
+function uncheckedSql(repo: Repo, web: Resource): string | undefined {
+  const { runtime, envVars, preDeployCommand, rootDir = "." } = web.node;
+  if (runtime === "static" || typeof rootDir !== "string" || !Array.isArray(envVars)) return;
+  if (!envVars.some((v) => v?.fromDatabase || v?.key === "DATABASE_URL")) return;
+  const commands = [preDeployCommand, startCommand(repo, web)?.command];
+  const local = serviceRepo(repo, rootDir);
+  const migrates = /\bmigrat(?:e|ions?)\b|\bschema\b|\.sql\b/i;
+  if (commands.some((cmd) => typeof cmd === "string" && (migrates.test(cmd) || (local && migrates.test(expandScripts(local, cmd)))))) return;
+  const prefix = posix.join(rootDir, "./");
+  return repo.find(/\.sql$/i).find((file) =>
+    (prefix === "./" || file.startsWith(prefix)) &&
+    !/(^|\/)(tests?|__tests__|fixtures|e2e)\//.test(file) &&
+    /\b(?:create|alter)\s+table\b/i.test(repo.read(file) ?? "")
+  );
+}
+
 // The variables the Prisma datasource reads its url and directUrl from.
 export function prismaUrls(repo: Repo): { url?: string; directUrl?: string } {
   const datasource = (prismaSchema(repo)?.text ?? "").match(/datasource\s+\w+\s*\{([^}]*)\}/)?.[1] ?? "";
@@ -119,6 +170,17 @@ function blueprintFindings(repo: Repo, doc: any): Finding[] {
   // how workers start and stop
   for (const worker of services.filter((r) => r.node.type === "worker")) {
     const start = startCommand(repo, worker);
+    const missing = start?.key === "startCommand" && missingWorkerFile(repo, worker, start.command);
+    if (missing) {
+      push({
+        id: "render/worker-entrypoint",
+        severity: "error",
+        line: lineOfKey(worker, "startCommand"),
+        message: `Worker ${name(worker)} starts Node with ${missing}, but that file is missing and the build only installs dependencies.`,
+        fix: "Check the file into the repository or correct startCommand relative to rootDir. If the file is generated, build it before starting the worker.",
+        docs: `${GUIDE}#run-workers-on-a-background-worker`,
+      });
+    }
     if (start && !start.key && /react-router-serve|docker-start|\b(npm|pnpm|yarn)\s+(run\s+)?start\b/.test(expandScripts(repo, start.command))) {
       push({
         id: "render/worker-command",
@@ -186,6 +248,19 @@ function blueprintFindings(repo: Repo, doc: any): Finding[] {
     });
   }
   const web = services.find((r) => r.node.type === "web");
+  for (const service of services.filter((r) => !prisma && r.node.type === "web")) {
+    const sql = uncheckedSql(repo, service);
+    if (sql) {
+      push({
+        id: "render/sql-migrations",
+        severity: "manual",
+        line: service.line,
+        message: `${sql} changes tables, but ${name(service)} has no recognizable SQL migration in its pre-deploy or start command.`,
+        fix: "Verify the migration runs before the web service and workers need the tables. Test the pre-deploy command or external pipeline against an empty test database.",
+        docs: `${GUIDE}#run-migrations-once-per-deploy`,
+      });
+    }
+  }
   if (prisma && web && !migrates && repo.find(/(^|\/)migrations\/[^/]+\/migration\.sql$/).length > 0) {
     push({
       id: "render/no-migrations",

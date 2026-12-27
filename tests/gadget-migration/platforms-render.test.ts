@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, describe, it } from "node:test";
 import { preflight } from "../../skills/gadget/gadget-migration/scripts/preflight.ts";
@@ -80,6 +80,95 @@ describe("Render checks on render-good", () => {
   it("reports nothing", () => {
     const findings = renderFindings(fixture("render-good"));
     assert.deepEqual(findings.map(where), []);
+  });
+});
+
+describe("native Node services with a SQL schema", () => {
+  const blueprint = `services:
+  - type: web
+    name: test-web
+    runtime: node
+    healthCheckPath: /healthz
+    preDeployCommand: node setup.js --schema-only
+    startCommand: node server.js
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+  - type: worker
+    name: test-worker
+    runtime: node
+    buildCommand: npm ci
+    startCommand: node worker.js
+    maxShutdownDelaySeconds: 60
+`;
+  function check(yaml: string, files: Record<string, string> = {}) {
+    const dir = mkdtempSync(join(tmpdir(), "render-sql-"));
+    temps.push(dir);
+    for (const [path, text] of Object.entries({
+      "render.yaml": yaml,
+      "schema.sql": "create table widget (id bigint primary key);",
+      "package.json": JSON.stringify({ scripts: { migrate: "node setup.js --schema-only", worker: "node missing.js" } }),
+      "setup.js": "",
+      "server.js": "",
+      "worker.js": "",
+      ...files,
+    })) {
+      mkdirSync(dirname(join(dir, path)), { recursive: true });
+      writeFileSync(join(dir, path), text);
+    }
+    return renderFindings(dir);
+  }
+
+  it("checks the worker's literal entry point relative to its own rootDir", () => {
+    assert.deepEqual(check(blueprint), []);
+    const missing = check(blueprint.replace("node worker.js", "node ./no-such-file.js"));
+    assert.deepEqual(missing.map(where), ["render/worker-entrypoint render.yaml:15"]);
+    assert.equal(missing[0].severity, "error");
+    assert.match(missing[0].message, /no-such-file\.js/);
+    const nested = blueprint.replace("    buildCommand", "    rootDir: ./jobs\n    buildCommand");
+    assert.deepEqual(check(nested).map(where), ["render/worker-entrypoint render.yaml:16"]);
+    assert.deepEqual(check(nested, { "jobs/worker.js": "" }), []);
+    const malformed = nested.replace("    healthCheckPath: /healthz\n", "");
+    assert.deepEqual(check(malformed, { "jobs/package.json": "{" }).map((f) => f.id), ["render/health-check"]);
+  });
+
+  it("also checks a worker script without losing the package manager warning", () => {
+    const yaml = blueprint.replace("node worker.js", "npm run worker");
+    const found = check(yaml);
+    assert.deepEqual(found.map((f) => f.id).sort(), ["render/worker-command", "render/worker-entrypoint"]);
+    const generated = { scripts: { preworker: "node generate.js", worker: "node missing.js" } };
+    assert.deepEqual(check(yaml, { "package.json": JSON.stringify(generated) }).map((f) => f.id), ["render/worker-command"]);
+  });
+
+  it("doesn't treat generated or dynamic paths as missing source files", () => {
+    assert.deepEqual(check(blueprint.replace("npm ci", "npm ci && npm run build").replace("worker.js", "dist/jobs.js")), []);
+    assert.deepEqual(check(blueprint.replace("worker.js", "$ENTRY.js")), []);
+    assert.deepEqual(check(blueprint.replace("worker.js", "generated.js"), { "package.json": '{"scripts":{"postinstall":"node generate.js"}}' }), []);
+  });
+
+  const noMigration = blueprint.replace(/    preDeployCommand: .*\n/, "");
+  it("uses a nested web service's own schema and package scripts", () => {
+    const nested = noMigration.replace("    healthCheckPath", "    rootDir: ./app\n    healthCheckPath");
+    assert.deepEqual(check(nested), []);
+    const ddl = { "app/migrations/001.sql": "alter table widget add column sku text;" };
+    assert.deepEqual(check(nested, ddl).map((f) => f.id), ["render/sql-migrations"]);
+    const setup = nested.replace("    startCommand: node server.js", "    preDeployCommand: npm run setup\n    startCommand: node server.js");
+    assert.deepEqual(check(setup, { ...ddl, "app/package.json": '{"scripts":{"setup":"psql -f migrations/001.sql"}}' }), []);
+  });
+
+  it("asks how the database gets its tables when the SQL step disappears", () => {
+    const missing = check(noMigration);
+    assert.deepEqual(missing.map(where), ["render/sql-migrations render.yaml:2"]);
+    assert.equal(missing[0].severity, "manual");
+    assert.match(missing[0].message, /schema\.sql/);
+    assert.deepEqual(check(blueprint.replace("node setup.js --schema-only", "npm run migrate")), []);
+    assert.deepEqual(check(noMigration.replace("node server.js", "npm run migrate && node server.js")), []);
+  });
+
+  it("ignores test fixtures, query files and unrelated services", () => {
+    assert.deepEqual(check(noMigration, { "schema.sql": "select * from widget;", "tests/schema.sql": "create table dummy (id int);" }), []);
+    assert.deepEqual(check(noMigration.replace("DATABASE_URL", "REDIS_URL")), []);
+    assert.deepEqual(check(noMigration.replace("runtime: node", "runtime: static")), []);
   });
 });
 
