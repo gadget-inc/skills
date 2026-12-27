@@ -154,7 +154,7 @@ Models in the `bigcommerce` namespace live in `api/models/bigcommerce/<model>/` 
 
 ## Cutover order
 
-1. Deploy the new app with the same client id and secret, load the exported stores and custom models, and move each id sequence with the gap from [schema-mapping.md](schema-mapping.md#move-sequences-after-loading). The new app writes records from step 2 on, and Gadget's records from the catch-up need ids below them.
+1. Deploy the new app with the same client id and secret, load the exported stores and custom models, and [map source IDs](schema-mapping.md#move-sequences-after-loading) from the first load because the new app starts writing in step 2.
 2. Register the new app's webhooks for every store. Both apps now receive every event, so make sure the new app's writes to BigCommerce and its emails are off, or the Gadget app's are.
 3. Stop writes in Gadget, turn off its scheduled actions, let its queue drain, and run the final export from [data-export.md](data-export.md#it-isnt-a-snapshot) and load it, as in steps 1 to 3 of the "Cutover without Shopify" section of [non-shopify-apps.md](non-shopify-apps.md#cutover-without-shopify). Without this step, every record Gadget wrote after the first export stays behind. Turn on the new app's cron jobs after the load.
 4. Change the four callback URLs in the Developer Portal. Merchants who open the app now load the new one.

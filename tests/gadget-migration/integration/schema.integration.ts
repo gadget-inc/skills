@@ -119,31 +119,21 @@ describe("schema-mapping.md", { skip }, () => {
     await assert.rejects(admin.query(`${widget} values (107, 1, '', null, now())`), /widget_name_present/);
   });
 
-  it("moves the sequence past imported ids, leaving a gap for records Gadget creates before the switch", async () => {
-    await admin.query(sql("schema-mapping.md", "db/after_import.sql"));
-    const { rows } = await admin.query("insert into widget (shop_id, name, updated_at) values (1, 'new', now()) returning id");
-    assert.equal(Number(rows[0].id), 1_000_105); // the highest imported id was 104
-    // a record Gadget created after the export arrives in the catch-up load with its next id, and fits in the gap
-    await admin.query(`${widget} values (105, 1, 'created in Gadget after the export', null, now())`);
-  });
-
-  it("leaves the gap on a model with no exported records, where max(id) is null", async () => {
+  it("advances the sequence after the last import without rewinding an empty or depleted table", async () => {
     const client = await admin.connect();
     try {
-      // rolled back at the end: an empty widget table in its own schema, so the snippet runs unchanged
       await client.query("begin");
-      await client.query("create schema empty_model; set local search_path to empty_model");
-      await client.query("create table widget (id bigserial primary key, name text)");
-      const nextId = async () => Number((await client.query("insert into widget (name) values ('new') returning id")).rows[0].id);
-
-      // without coalesce, setval gets null, changes nothing, and the first new record takes id 1
-      await client.query("savepoint without_coalesce");
-      await client.query("select setval(pg_get_serial_sequence('widget', 'id'), (select max(id) from widget) + 1000000)");
-      assert.equal(await nextId(), 1);
-      await client.query("rollback to savepoint without_coalesce");
-
-      await client.query(sql("schema-mapping.md", "db/after_import.sql"));
-      assert.equal(await nextId(), 1_000_001);
+      await client.query("create temporary table widget (id bigserial primary key)");
+      const next = async () => Number((await client.query("insert into widget default values returning id")).rows[0].id);
+      const reset = sql("schema-mapping.md", "db/after_import.sql");
+      await client.query(reset);
+      assert.equal(await next(), 1);
+      await client.query("insert into widget values (1000001)");
+      await client.query(reset);
+      assert.equal(await next(), 1_000_002);
+      await client.query("delete from widget");
+      await client.query(reset);
+      assert.equal(await next(), 1_000_003);
     } finally {
       await client.query("rollback");
       client.release();
@@ -297,6 +287,25 @@ insert into "widget" values (220, 1, 'from the dump', 'SKU-220', '2026-01-01T00:
     assert.throws(() => load(), /cannot affect row a second time/);
   });
 
+  it("rejects a primary key collision and maps a staged import separately on retries", async () => {
+    await admin.query(`${widget} values (1000001, 2, 'local', null, '2026-10-01')`);
+    const incoming = [record(1_000_001, "imported", "2026-11-01T00:00:00Z")];
+    assert.throws(() => apiLoad(incoming), /widget_pkey/);
+    assert.deepEqual(await names([1_000_001]), { 1000001: "local" });
+
+    // The staged variant omits the local primary key on both sides of the insert.
+    const mapped = sql("data-export.md", "scripts/load-widgets.sql")
+      .replace("(id, gadget_source_id,", "(gadget_source_id,")
+      .replace("select id::bigint, id::bigint,", "select id::bigint,");
+    apiLoad(incoming, mapped);
+    apiLoad(incoming, mapped);
+    const { rows } = await admin.query("select id, name from widget where gadget_source_id = 1000001");
+    assert.equal(rows.length, 1);
+    assert.notEqual(rows[0].id, "1000001");
+    assert.equal(rows[0].name, "imported");
+    assert.deepEqual(await names([1_000_001]), { 1000001: "local" });
+  });
+
   it("applies a later export, and never lets an older copy overwrite a newer row", async () => {
     apiLoad([record(210, "renamed", "2026-11-05T00:00:00.000Z")]);
     assert.deepEqual(await names([210]), { 210: "renamed" });
@@ -333,7 +342,7 @@ insert into "widget" values (220, 1, 'from the dump', 'SKU-220', '2026-01-01T00:
     }
   });
 
-  it("deletes missing imports and keeps target-only IDs even below the old example cutoff", async () => {
+  it("deletes missing imports by source ID and keeps a local row with the same numeric ID", async () => {
     const client = await admin.connect();
     try {
       await client.query("begin");
@@ -344,17 +353,15 @@ insert into "widget" values (220, 1, 'from the dump', 'SKU-220', '2026-01-01T00:
         create schema final_batch;
         create table final_batch.widget (id numeric primary key);
         insert into final_batch.widget values (1);
-        create temp table widget (id bigserial primary key);
-        insert into widget select id from first_batch.widget;
+        create temp table widget (id bigint primary key, gadget_source_id bigint unique);
+        insert into widget values (2, null), (41, 1), (42, 2);
       `);
-      await client.query(sql("schema-mapping.md", "db/after_import.sql"));
-      await client.query("insert into widget default values"); // 1,000,003 belongs to the new app
       const reconcile = sql("data-export.md", "scripts/delete-widgets.sql")
         .replaceAll(':"first_schema"', '"first_batch"')
         .replaceAll(':"export_schema"', '"final_batch"');
       await client.query(reconcile);
       const { rows } = await client.query("select id::int from widget order by id");
-      assert.deepEqual(rows.map((row) => row.id), [1, 1_000_003]);
+      assert.deepEqual(rows.map((row) => row.id), [2, 41]);
     } finally {
       await client.query("rollback");
       client.release();

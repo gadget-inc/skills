@@ -15,6 +15,7 @@ before(async () => {
     create table shopify_order_line_item (id bigint primary key, order_id bigint not null references shopify_order (id) on delete cascade);
   `);
   await admin.query(sql("shopify-webhooks.md", "db/migrations/processed_webhook.sql"));
+  await admin.query(sql("shopify-webhooks.md", "db/migrations/order_paid_work.sql"));
   await admin.query(sql("actions-and-transactions.md", "db/migrations/outbox.sql"));
 });
 
@@ -88,7 +89,7 @@ describe("shopify-webhooks.md", { skip }, () => {
     // Run the same handler and SQL the guide uses for all three sources.
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
     const changedField = new AsyncFunction(
-      "client", "shopId", "payload", "source", "upsertOrderFromWebhook", "upsertOrderFromReconciliation",
+      "client", "shopId", "payload", "source", "cutover", "upsertOrderFromWebhook", "upsertOrderFromReconciliation",
       blocks("shopify-webhooks.md", "app/jobs/handleOrderUpdated.server.ts")[0]
     );
     let drainOutbox: Function;
@@ -107,11 +108,11 @@ describe("shopify-webhooks.md", { skip }, () => {
 
     type Payload = { id: number | string; total_price: string; financial_status: string | null; updated_at: string; created_at?: string };
     type Source = "webhook" | "reconciliation" | "backfill";
-    const handleOrderUpdated = async (shopId: number, payload: Payload, { source }: { source: Source }) => {
+    const handleOrderUpdated = async (shopId: number, payload: Payload, { source, cutover = false }: { source: Source; cutover?: boolean }) => {
       const client = await admin.connect();
       try {
         await client.query("begin");
-        await changedField(client, shopId, payload, source, webhookUpsert(), reconcileUpsert());
+        await changedField(client, shopId, payload, source, cutover, webhookUpsert(), reconcileUpsert());
         await client.query("commit");
       } catch (error) {
         await client.query("rollback");
@@ -148,7 +149,9 @@ describe("shopify-webhooks.md", { skip }, () => {
       const { orderFromGraphql } = await importBlock(sql("shopify-sync.md", "app/shopify/orderFromGraphql.server.ts"));
       const loop = sql("shopify-sync.md", "app/jobs/reconcile.server.ts");
       const { reconcile } = await importBlock(`
-        export async function reconcile(admin, shopId, lastRunAt, handleOrderUpdated, orderFromGraphql) {
+        export async function reconcile(admin, shopId, lastRunAt, handleOrderUpdated, orderFromGraphql, cutover = false) {
+          const until = new Date("2026-11-08T11:00:00Z");
+          const saveCheckpoint = async () => {};
           ${loop}
         }
       `);
@@ -177,6 +180,25 @@ describe("shopify-webhooks.md", { skip }, () => {
       assert.equal(await waiting(), 1);
       await tick();
       assert.deepEqual(queued.map(({ name, data }) => ({ name, data })), [{ name: "orderPaid", data: { shopId: "1", orderId: "23" } }]);
+    });
+
+    it("checks payment outcomes for both catch-up and held deliveries and releases reviewed work once", async () => {
+      const pending = { id: 71, total_price: "15.00", financial_status: "pending", updated_at: "2026-11-08T08:00:00Z" };
+      await admin.query("insert into order_paid_work values (1, 71, 'handled'), (1, 72, 'ready')");
+      for (const id of [71, 72, 73]) {
+        await handleOrderUpdated(1, { ...pending, id }, { source: "backfill" });
+        const paid = { ...pending, id, financial_status: "paid", updated_at: "2026-11-08T08:30:00Z" };
+        await handleOrderUpdated(1, paid, { source: id === 73 ? "webhook" : "reconciliation", cutover: true });
+        await handleOrderUpdated(1, paid, { source: "reconciliation", cutover: true });
+        assert.equal((await stored(id)).financial_status, "paid");
+      }
+      await tick();
+      assert.deepEqual(queued.map((job) => job.data.orderId), ["72"]);
+      assert.equal((await admin.query("select status from order_paid_work where shop_id = 1 and order_id = 73")).rows[0].status, "review");
+      const release = sql("shopify-webhooks.md", "app/sql/release_order_paid.sql");
+      for (const id of [71, 72, 73, 73]) await admin.query(release, [1, id]);
+      await tick();
+      assert.deepEqual(queued.map((job) => job.data.orderId), ["72", "73"]);
     });
 
     it("carries Shopify creation times through the order writes into the 59-day delete sweep", async () => {

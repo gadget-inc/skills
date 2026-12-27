@@ -64,15 +64,22 @@ Data export notes each model's highest id when it starts, then reads rows in id 
 
 ## Load the records
 
-Load parents before children, with the same script for the first and final export. It reads from whichever schema holds the export:
+Give each imported custom table a nullable, unique source ID before the first load. Only the importer sets it. Records created by the new app leave it null. If a Gadget ID collides with a local primary key, the insert fails and preserves the local row. Stop and resolve the mapping before retrying. For an earlier import, populate this column only from verified import records.
+
+```sql
+-- in db/migrations/widget_source_id.sql
+alter table widget add column gadget_source_id bigint unique;
+```
+
+Skip that migration if you used the Prisma schema in [schema-mapping.md](schema-mapping.md), which already includes the column. Load parents before children. The script below preserves IDs while destination writes are paused. For a staged move, use the [separate ID mapping](schema-mapping.md#move-sequences-after-loading) from the first load.
 
 ```sql
 -- in scripts/load-widgets.sql
 -- run with: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -v export_schema=gadget_export_first -f scripts/load-widgets.sql
-insert into widget (id, shop_id, name, sku, created_at, updated_at)
-select id::bigint, shop::bigint, name, sku, "createdAt", "updatedAt"
+insert into widget (id, gadget_source_id, shop_id, name, sku, created_at, updated_at)
+select id::bigint, id::bigint, shop::bigint, name, sku, "createdAt", "updatedAt"
 from :"export_schema".widget
-on conflict (id) do update
+on conflict (gadget_source_id) do update
   set shop_id = excluded.shop_id, name = excluded.name, sku = excluded.sku, updated_at = excluded.updated_at
   -- keeps a row the new app changed after the export
   where widget.updated_at < excluded.updated_at;
@@ -98,7 +105,7 @@ create trigger widget_set_updated_at before update on widget
 for each row execute function set_updated_at();
 ```
 
-**Skip rows the new app deleted.** The `where` clause can't protect a row that no longer exists: a record the new app deleted before the final load has no row for `on conflict` to find, so the load inserts it again. If the new app deletes rows of this model before then, save each deleted id in a table such as `deleted_widget`, from the code that deletes or with an `after delete` trigger, and add `where id::bigint not in (select id from deleted_widget)` after `from :"export_schema".widget`.
+**Skip rows the new app deleted.** The `where` clause can't protect a row that no longer exists: a record the new app deleted before the final load has no row for `on conflict` to find, so the load inserts it again. If the new app deletes rows of this model before then, save each deleted row’s non-null `gadget_source_id` in a table such as `deleted_widget`, from the code that deletes or with an `after delete` trigger, and add `where id::bigint not in (select id from deleted_widget)` after `from :"export_schema".widget`.
 
 **Remove the records Gadget deleted.** Keep the IDs you imported from Gadget. For a first load into an empty table, use the first export as that list. If you skipped rows, loaded more batches or started with a populated table, record the IDs you actually imported in a separate staging table and use that instead.
 
@@ -109,8 +116,8 @@ Only compare those IDs with a completed final export containing every surviving 
 -- psql "$DATABASE_URL" -1 -v ON_ERROR_STOP=1 -v first_schema=gadget_export_first -v export_schema=gadget_export_final -f scripts/delete-widgets.sql
 delete from widget
 using :"first_schema".widget as imported
-where widget.id = imported.id::bigint
-  and not exists (select 1 from :"export_schema".widget as final where final.id::bigint = widget.id);
+where widget.gadget_source_id = imported.id::bigint
+  and not exists (select 1 from :"export_schema".widget as final where final.id::bigint = widget.gadget_source_id);
 ```
 
 ## Export with the Internal API
@@ -235,10 +242,10 @@ Three models are not Shopify's data, so Shopify can't give them back:
 - **Leaving `id` out of a model's fields.** Every BelongsTo that points at the record breaks.
 - **Loading the `_loading` schema.** That export didn't finish.
 - **Changing models during an export.** A schema change fails it, so export again without changing models or fields. For a read timeout, export fewer models at a time. A failed PostgreSQL export is usually the hostname, credentials, CA, or permission to create schemas on the writable primary.
-- **Loading with plain inserts.** The final load and a restarted Internal API export both repeat rows. Upsert on `id`.
+- **Loading with plain inserts.** The final load and a restarted Internal API export both repeat rows. Upsert on `gadget_source_id`.
 - **Treating the first export as final.** Records changed during it are stale or missing. Export again after writes stop.
 - **Deleting against a partial id list.** A changes-only catch-up, or an export that stopped partway, lists live records as missing, and the delete removes them.
-- **Forgetting the sequence.** After loading a table with its own id sequence, move it past the highest id ([schema-mapping.md](schema-mapping.md)).
+- **Forgetting the sequence.** After the final load with preserved IDs, advance the sequence before allowing writes ([schema-mapping.md](schema-mapping.md)).
 
 ## Related references
 

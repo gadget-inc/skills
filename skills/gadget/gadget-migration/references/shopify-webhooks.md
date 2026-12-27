@@ -174,7 +174,21 @@ Handle the delete topics too, such as `orders/delete` and `products/delete`. The
 
 ## Do work only when a field you care about changed
 
-Gadget actions often checked `record.changed("financialStatus")` before doing work. Take a lock, read the old value, write, and compare, all in one transaction. Use this block inside `handleOrderUpdated(shopId, payload, { source })`, in a transaction scoped to that shop. Use `"webhook"` for deliveries, `"reconciliation"` for a fresh read from Shopify and `"backfill"` for the initial import. Load the two SQL statements above as `upsertOrderFromWebhook` and `upsertOrderFromReconciliation`. Only a fresh read can repair a same-second change. A backfill writes the order without sending historical payment jobs.
+Gadget actions often checked `record.changed("financialStatus")` before doing work. Take a lock, read the old value, write, and compare, all in one transaction. This example sends one paid notification per store and order. If the app sends one per payment, use the stable Shopify transaction ID in the key and payload and reconcile individual transactions. A webhook ID or the order's last update time cannot identify the same payment across two apps.
+
+```sql
+-- in db/migrations/order_paid_work.sql
+create table order_paid_work (
+  shop_id bigint not null,
+  order_id bigint not null,
+  status text not null check (status in ('handled', 'ready', 'review', 'queued')),
+  primary key (shop_id, order_id)
+);
+```
+
+At the switch, keep accepting webhooks into a durable queue and hold the workers. After Gadget drains, import evidence from its job history or the service that sent the notification. Mark confirmed deliveries `handled` and confirmed unsent work `ready`. Leave uncertain keys absent. Keep this table private to workers and use the same shop policies as for orders.
+
+Pass `cutover: true` to `handleOrderUpdated(shopId, payload, { source, cutover })` for catch-up and deliveries received during the handoff, including retries. Persist that flag with queued work. Use `false` for normal traffic. Load the SQL statements above as `upsertOrderFromWebhook` and `upsertOrderFromReconciliation`. Run this block in a transaction scoped to the shop. Only a fresh read can repair a same-second change. A backfill writes the order without sending historical payment jobs.
 
 ```typescript
 // in app/jobs/handleOrderUpdated.server.ts
@@ -186,11 +200,35 @@ await client.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`or
 const before = await client.query("select financial_status from shopify_order where id = $1 for update", [orderId]);
 const written = await client.query(upsert, values);
 const becamePaid = written.rowCount === 1 && payload.financial_status === "paid" && before.rows[0]?.financial_status !== "paid";
-// the outbox row commits with the write: a retry after the commit finds the order already paid and queues nothing
 if (source !== "backfill" && becamePaid) {
-  await client.query("insert into outbox (job_name, payload) values ('orderPaid', $1)", [{ shopId: String(shopId), orderId: String(orderId) }]);
+  // Unknown handoff work stays visible for review. Only a new claim can queue a job.
+  const claim = await client.query(
+    `insert into order_paid_work (shop_id, order_id, status) values ($1, $2, $3)
+     on conflict (shop_id, order_id) do update set status = 'queued'
+       where order_paid_work.status = 'ready'
+     returning status`,
+    [shopId, orderId, cutover ? "review" : "queued"]
+  );
+  if (claim.rows[0]?.status === "queued") {
+    await client.query("insert into outbox (job_name, payload) values ('orderPaid', $1)", [{ shopId: String(shopId), orderId: String(orderId) }]);
+  }
 }
 ```
+
+Check remaining `review` and `ready` rows before finishing. A replay may find an already-paid order, so resolve each key directly. For a confirmed delivery mark it `handled`. For confirmed unsent work run this statement once with the shop and order IDs. It queues the work even when the order no longer changes.
+
+```sql
+-- in app/sql/release_order_paid.sql
+with claimed as (
+  update order_paid_work set status = 'queued'
+  where shop_id = $1 and order_id = $2 and status in ('review', 'ready')
+  returning shop_id, order_id
+)
+insert into outbox (job_name, payload)
+select 'orderPaid', jsonb_build_object('shopId', shop_id::text, 'orderId', order_id::text) from claimed;
+```
+
+Keep the claim after the outbox drains. Use the same business key for provider idempotency on worker retries.
 
 Compare with the value you act on, not only for a change: a check for any change also fires on `pending` and `refunded`. The comparison also stops echo loops, where your app writes to Shopify, Shopify sends the change back as a webhook, and the handler writes to Shopify again.
 

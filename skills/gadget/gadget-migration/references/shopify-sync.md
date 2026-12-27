@@ -45,7 +45,7 @@ const { data } = await response.json();
 if (data.bulkOperationRunQuery.userErrors.length) throw new Error(JSON.stringify(data.bulkOperationRunQuery.userErrors));
 ```
 
-Subscribe to the `bulk_operations/finish` topic to hear when it ends, then read its `url` with `bulkOperation(id:)` on API version 2026-01 and later (`currentBulkOperation` before that). Shopify says that webhook isn't guaranteed, so also poll with the same query. The result URL expires after a week, and Shopify stops an operation that runs longer than 10 days.
+Subscribe to `bulk_operations/finish` and poll as a fallback. In the examples, `waitForBulk(id)` is your poller. Read `id status url objectCount` with `bulkOperation(id:)` on API version 2026-01 and later or `currentBulkOperation` on older versions. Wait for a terminal status, check the operation ID against the one you started for that store and fail on timeout or mismatch. The result URL expires after a week. Shopify stops an operation that runs longer than 10 days.
 
 Each line of the file is one node. Nested nodes come on their own lines after their parent, with a `__parentId`:
 
@@ -54,18 +54,43 @@ Each line of the file is one node. Nested nodes come on their own lines after th
 {"id":"gid://shopify/LineItem/111","quantity":2,"sku":"TEE-M","__parentId":"gid://shopify/Order/5123456789"}
 ```
 
-Stream it line by line instead of loading it into memory:
+Share this reader across the backfill, reconciliation and delete sweep. Shopify [returns a null URL for an empty result](https://shopify.dev/docs/apps/build/apis/graphql-admin/bulk-operations/queries). Accept it only when the completed operation reports zero objects. For the queries here, count every JSONL node, including child lines, against [`objectCount`](https://shopify.dev/docs/api/admin-graphql/latest/objects/BulkOperation). Never use `partialDataUrl`.
 
 ```typescript
-// in app/jobs/backfill.server.ts
+// in app/shopify/bulkNodes.server.ts
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 
-const file = await fetch(resultUrl);
-const lines = createInterface({ input: Readable.fromWeb(file.body as any) });
-for await (const line of lines) {
-  if (!line) continue;
-  const node = JSON.parse(line);
+type Result = { status: string; url: string | null; objectCount: string };
+
+export async function* bulkNodes(result: Result) {
+  if (result.status !== "COMPLETED" || !/^\d+$/.test(result.objectCount)) {
+    throw new Error("Incomplete Shopify bulk operation");
+  }
+  const expected = BigInt(result.objectCount);
+  if (result.url === null && expected === 0n) return;
+  if (!result.url) throw new Error("Missing Shopify bulk download URL");
+
+  const file = await fetch(result.url);
+  if (file.status !== 200 || !file.body) throw new Error(`Bulk download failed (${file.status})`);
+  const lines = createInterface({ input: Readable.fromWeb(file.body as any), crlfDelay: Infinity });
+  let count = 0n;
+  for await (const line of lines) {
+    if (!line) continue;
+    const node = JSON.parse(line);
+    if (!node?.id || ++count > expected) throw new Error("Unexpected bulk record");
+    yield node;
+  }
+  if (count !== expected) throw new Error(`Expected ${expected} bulk records, received ${count}`);
+}
+```
+
+Import `bulkNodes` in each job. Finish the entire loop before saving a checkpoint or deleting anything. A failed stream can leave some upserts committed, so retry the same window with idempotent writes.
+
+```typescript
+// in app/jobs/backfill.server.ts
+const result = await waitForBulk(data.bulkOperationRunQuery.bulkOperation.id);
+for await (const node of bulkNodes(result)) {
   const id = BigInt(node.id.split("/").pop());
   if (node.__parentId) await upsertLineItem(shopId, BigInt(node.__parentId.split("/").pop()), id, node);
   else await handleOrderUpdated(shopId, orderFromGraphql(node), { source: "backfill" });
@@ -106,29 +131,50 @@ Limits to plan around:
 
 ## Reconcile on a schedule
 
-Once a day, ask each store for records updated since the last successful run, with a margin, and write them with the reconciliation upsert from [shopify-webhooks.md](shopify-webhooks.md):
+For each store, capture `until` at the start of the run and use the previous successful checkpoint as `lastRunAt`. At cutover, start from that store's backfill start and set `cutover: true` for this job and held deliveries. This activates the [payment checks](shopify-webhooks.md#do-work-only-when-a-field-you-care-about-changed). Use `false` for normal scheduled runs.
+
+Shopify [limits pagination to 25,000 objects](https://shopify.dev/docs/api/usage/pagination-graphql#pagination-limits). If a window reaches the limit, replay the **whole bounded window** as a bulk query, even if the page says there are no more results. The same upsert and payment checks make the overlap safe. Use the bulk path directly for known large windows. Reuse `START_BULK_QUERY`, `waitForBulk` and `bulkNodes` from the backfill.
 
 ```typescript
 // in app/jobs/reconcile.server.ts
+const fields = "id createdAt updatedAt displayFinancialStatus totalPriceSet { shopMoney { amount } }";
 const RECONCILE_ORDERS = `#graphql
   query ReconcileOrders($query: String!, $after: String) {
     orders(first: 250, after: $after, query: $query, sortKey: UPDATED_AT) {
-      nodes { id createdAt updatedAt displayFinancialStatus totalPriceSet { shopMoney { amount } } }
+      nodes { ${fields} }
       pageInfo { hasNextPage endCursor }
     }
   }`;
 
-const since = new Date(lastRunAt.getTime() - 60 * 60 * 1000).toISOString(); // one hour of overlap
+const since = new Date(lastRunAt.getTime() - 60 * 60 * 1000).toISOString();
+const filter = `updated_at:>='${since}' updated_at:<'${until.toISOString()}'`;
+const applyOrder = (node: Parameters<typeof orderFromGraphql>[0]) =>
+  handleOrderUpdated(shopId, orderFromGraphql(node), { source: "reconciliation", cutover });
+
 let after: string | null = null;
+let seen = 0;
 do {
-  const response = await admin.graphql(RECONCILE_ORDERS, { variables: { query: `updated_at:>='${since}'`, after } });
+  const response = await admin.graphql(RECONCILE_ORDERS, { variables: { query: filter, after } });
   const { data } = await response.json();
-  // the same handler the webhook job calls, built as in "Do work only when a field you care about changed" in shopify-webhooks.md:
-  // a missed webhook still sends its email, and an order the webhooks already wrote does nothing
-  for (const node of data.orders.nodes) await handleOrderUpdated(shopId, orderFromGraphql(node), { source: "reconciliation" });
-  after = data.orders.pageInfo.hasNextPage ? data.orders.pageInfo.endCursor : null;
+  const { nodes, pageInfo } = data.orders;
+  seen += nodes.length;
+  if (seen >= 25_000) {
+    const query = `{ orders(query: ${JSON.stringify(filter)}) { edges { node { ${fields} } } } }`;
+    const start = await admin.graphql(START_BULK_QUERY, { variables: { query } });
+    const { bulkOperation, userErrors } = (await start.json()).data.bulkOperationRunQuery;
+    if (userErrors.length) throw new Error(JSON.stringify(userErrors));
+    const result = await waitForBulk(bulkOperation.id);
+    for await (const node of bulkNodes(result)) await applyOrder(node);
+    break;
+  }
+  for (const node of nodes) await applyOrder(node);
+  if (pageInfo.hasNextPage && !pageInfo.endCursor) throw new Error("Missing order cursor");
+  after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
 } while (after);
+await saveCheckpoint(shopId, until);
 ```
+
+Run only one window at a time per store and model. Save the upper bound only after **all** writes succeed. On a throttle, failed query or incomplete download, retry from the old checkpoint. If bulk operations are unavailable, split the window and finish each part before advancing. A single timestamp with too many orders still needs a bulk query.
 
 Gadget ran the whole model action for each record its reconciliation found, `onSuccess` included, with `trigger.type` set to `shopify_webhook_reconciliation`. A reconciliation that only upserts rows repairs the data and nothing else: an `orders/updated` webhook Shopify never delivered leaves the order correct a day later, and the "order paid" email it should have caused is never sent. So call the ported action, and have it pick the reconciliation upsert when `source` says so. Skip the work when the upsert wrote no row, or every nightly run repeats the side effects for records that didn't change. That decision comes from the write, so put the work in the outbox in the same transaction, as in [shopify-webhooks.md](shopify-webhooks.md#do-work-only-when-a-field-you-care-about-changed), for the reason in [Queue jobs that depend on a change](https://docs.gadget.dev/guides/moving-to-another-platform#queue-jobs-that-depend-on-a-change). A queue call after the commit that fails is lost: the reconciliation's retry upserts the same order, writes no row, and skips it.
 
@@ -217,9 +263,13 @@ if (data.bulkOperationRunQuery.userErrors.length) throw new Error(JSON.stringify
 // Shopify's clock, which also sets the updated_at values stored in shopify_updated_at
 const listStartedAt = new Date(data.bulkOperationRunQuery.bulkOperation.createdAt);
 
-// once bulkOperation(id:) reports COMPLETED, stream every line of its url as in "Backfill with bulk operations"
+const result = await waitForBulk(data.bulkOperationRunQuery.bulkOperation.id);
 const currentIds = new Set<bigint>();
-for await (const line of lines) if (line) currentIds.add(BigInt(JSON.parse(line).id.split("/").pop()));
+for await (const node of bulkNodes(result)) {
+  if (!/^gid:\/\/shopify\/Order\/\d+$/.test(node.id)) throw new Error("Unexpected order ID");
+  currentIds.add(BigInt(node.id.split("/").pop()));
+}
+if (BigInt(currentIds.size) !== BigInt(result.objectCount)) throw new Error("Duplicate order IDs");
 
 const deleted = await deleteMissing(pool, {
   shopId,
@@ -232,7 +282,7 @@ const deleted = await deleteMissing(pool, {
 console.log(`deleted ${deleted.length} orders from shop ${shopId}`, deleted.map(String));
 ```
 
-Start each list after webhooks stop reaching Gadget. If the app has per-store subscriptions, that needs them moved for every store, in step 6 of [cutover.md](cutover.md). A record deleted while the list runs, after the query already read it, stays in the list, and if its delete webhook went to Gadget nothing removes it. In a staged move, sweep each store after its own switch. Gadget ran its delete action when each of these webhooks arrived, so delete the rows without the side effects your delete handler adds. Child rows such as line items go with their parent only through `on delete cascade`; otherwise sweep their table too. Keep the logged ids: if a list turns out wrong, they are the records to restore from your export.
+Only call `deleteMissing` after verifying the list belongs to the intended store and covers the full query scope. Review an unexpectedly empty list even when Shopify confirms zero results. Start each list after webhooks stop reaching Gadget. If the app has per-store subscriptions, that needs them moved for every store, in step 6 of [cutover.md](cutover.md). A record deleted while the list runs, after the query already read it, stays in the list, and if its delete webhook went to Gadget nothing removes it. In a staged move, sweep each store after its own switch. Gadget ran its delete action when each of these webhooks arrived, so delete the rows without the side effects your delete handler adds. Child rows such as line items go with their parent only through `on delete cascade`; otherwise sweep their table too. Keep the logged ids: if a list turns out wrong, they are the records to restore from your export.
 
 ## Pace calls to each store
 

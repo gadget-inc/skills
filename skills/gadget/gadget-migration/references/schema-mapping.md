@@ -124,18 +124,19 @@ Computed views, the `.gelly` files in `api/views` and the queries passed to `api
 
 ## Move sequences after loading
 
-Tables with their own id sequence start counting at 1. After the first load and before the new app writes, move the sequence past the highest id, or the first new record collides with an imported one:
+Keep writes to imported tables paused until the final load completes. A gap above the highest exported ID can still collide with Gadget's next ID, especially after deletes or a filtered export. With all writers stopped, run this once per table that uses a positive, increment-by-one Postgres sequence. Run it after the final load and before removing stale imports or starting workers. Shopify resource IDs come from Shopify.
 
 ```sql
 -- in db/after_import.sql
-select setval(pg_get_serial_sequence('widget', 'id'), coalesce((select max(id) from widget), 0) + 1000000);
+-- Keep a sequence that's already ahead. The next insert uses the chosen value.
+select setval(
+  pg_get_serial_sequence('widget', 'id'),
+  greatest(coalesce(max(id), 0) + 1, nextval(pg_get_serial_sequence('widget', 'id'))),
+  false
+) from widget;
 ```
 
-The gap of 1,000,000 is for the records Gadget keeps creating between the export and the switch. They arrive in the final load with Gadget's next ids, and without the gap the new app hands out the same ids to its own records. Make the gap larger than the number of records Gadget could create in that window ([Reset id sequences](https://docs.gadget.dev/guides/moving-to-another-platform#reset-id-sequences)).
-
-Reserve this gap once. For [delete reconciliation](data-export.md#load-the-records), use the actual imported IDs. The sequence value alone cannot establish where a row came from.
-
-Keep the `coalesce` for a model with no exported records: there `max(id)` is null, `setval` with a null value changes nothing, and the sequence stays at 1, so Gadget's first record after the export and the new app's first record both get id 1. Tables for Shopify models use Shopify's ids and have no sequence.
+**If both apps must create records during the move**, use separate IDs from the first load onward. Let the destination generate `id` for every custom record by omitting it from both the insert and the select. Keep the original ID in `gadget_source_id` and upsert on that column. Translate foreign keys, queued job arguments and external references through this mapping. Check for missing parents before loading children. Compare and reconcile by source ID within the same store. The destination sequence advances automatically in this mode.
 
 ## A Shopify model and a custom model in Prisma
 
@@ -167,6 +168,7 @@ model ShopifyOrder {
 
 model Widget {
   id        BigInt    @id @default(autoincrement())
+  gadgetSourceId BigInt? @unique @map("gadget_source_id")
   shopId    BigInt    @map("shop_id")
   name      String
   sku       String?
