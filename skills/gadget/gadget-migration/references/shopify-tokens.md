@@ -127,17 +127,19 @@ if (!clientId || !process.env.SHOPIFY_API_SECRET || !process.env.GADGET_EXPORT_A
 const gadget = new Client({ environment: "Production", authenticationMode: { apiKey: process.env.GADGET_EXPORT_API_KEY } });
 const prisma = new PrismaClient();
 
-const pending = new Set(ids);
-const needMerchant: string[] = [];
-const tryAgain: string[] = [];
+type Status = "moved" | "existing" | "needs_reauthorization" | "conflict" | "error" | "unmatched";
+type Result = { id: string; shop?: string; status: Status };
+const results = new Map<string, Result>(ids.map(id => [id, { id, status: "unmatched" }]));
 const filter = { state: { inState: "created.installed" as const }, installedViaApiKey: { equals: clientId }, id: { in: ids } };
 
 let cursor: string | undefined;
 do {
   const shops = await gadget.internal.shopifyShop.findMany({ first: 50, after: cursor, filter });
   for (const shop of shops) {
-    if (shop.installedViaApiKey !== clientId || !pending.delete(String(shop.id))) continue;
+    const id = String(shop.id);
+    if (shop.installedViaApiKey !== clientId || results.get(id)?.status !== "unmatched") continue;
     const domain = shop.myshopifyDomain;
+    const record = (status: Status) => results.set(id, { id, shop: domain, status });
     const sessionId = `offline_${domain}`;
     const where = { id: sessionId };
     const existing = await prisma.session.findUnique({ where });
@@ -146,13 +148,13 @@ do {
       if (shop.refreshToken) {
         if (!shop.accessToken || !shop.accessTokenExpiresAt || !shop.refreshTokenExpiresAt || !(new Date(shop.refreshTokenExpiresAt).getTime() > Date.now())) {
           console.error(`Check the source token and expiry times for ${domain}`);
-          tryAgain.push(domain);
+          record("error");
           continue;
         }
         tokens = { accessToken: shop.accessToken, expiresAt: shop.accessTokenExpiresAt, refreshToken: shop.refreshToken, refreshTokenExpiresAt: shop.refreshTokenExpiresAt };
       } else if (shop.accessTokenExpiresAt) {
-        console.log(`skip ${domain}: Shopify already rejected its refresh token, so it needs the merchant to open the app`);
-        needMerchant.push(domain);
+        console.error(`Merchant authorization required for ${domain}`);
+        record("needs_reauthorization");
         continue;
       } else {
         try {
@@ -161,7 +163,7 @@ do {
           if (error instanceof InvalidClient) throw error; // every store would fail the same way: fix the secret and run it again
           // one store's refusal must not end the run, or every later run stops at the same store.
           // These errors name only the store and the status, so they are safe to print
-          (error instanceof ReauthorizationRequired ? needMerchant : tryAgain).push(domain);
+          record(error instanceof ReauthorizationRequired ? "needs_reauthorization" : "error");
           console.error(`failed ${domain}: ${error instanceof ReauthorizationRequired ? "Shopify requires reauthorization" : (error as Error).message}`);
           continue;
         }
@@ -187,7 +189,7 @@ do {
     if (!saved || saved.shop !== domain || saved.isOnline !== false || !saved.accessToken || !saved.expires ||
         !saved.refreshToken || !saved.refreshTokenExpires || !(new Date(saved.refreshTokenExpires).getTime() > Date.now())) {
       console.error(`Check the offline session for ${domain}`);
-      tryAgain.push(domain);
+      record("error");
       continue;
     }
     if (shop.refreshToken) {
@@ -198,33 +200,38 @@ do {
           new Date(saved.expires).getTime() !== new Date(current.accessTokenExpiresAt).getTime() ||
           new Date(saved.refreshTokenExpires).getTime() !== new Date(current.refreshTokenExpiresAt).getTime()) {
         console.error(`Conflicting session for ${domain}. Verify which pair is current before continuing.`);
-        tryAgain.push(domain);
+        record("conflict");
         continue;
       }
       await gadget.internal.shopifyShop.update(shop.id, { refreshToken: null });
     }
-    console.log(existing ? `skip ${domain}: the new app already has a session` : `moved ${domain}`);
+    record(existing ? "existing" : "moved");
   }
   cursor = shops.hasNextPage ? shops.endCursor : undefined;
 } while (cursor);
 
-if (pending.size) {
-  console.error(`Check installation status and client ID for shop IDs: ${[...pending].join(", ")}`);
+const stores = [...results.values()];
+console.log(JSON.stringify({ clientId, stores }));
+if (stores.some(s => ["unmatched", "conflict", "error"].includes(s.status))) {
   process.exitCode = 1;
-}
-if (needMerchant.length) console.log(`${needMerchant.length} stores need their merchant to open the app: ${needMerchant.join(", ")}`);
-if (tryAgain.length) {
-  // Resolve session conflicts before retrying. For 429 and 5xx, back off before the next attempt.
-  console.log(`${tryAgain.length} stores failed with another error: ${tryAgain.join(", ")}`);
-  process.exitCode = 1;
+} else if (stores.some(s => s.status === "needs_reauthorization")) {
+  process.exitCode = 2;
 }
 ```
 
-From the new host, run one Admin API query for the development store through `unauthenticated.admin(shop)` and confirm the next refresh succeeds. Shopify's IP allowlist applies to the Admin API calls. Resolve every flagged store before enabling its jobs.
+Save stdout to a fresh private file for each batch. A completed run writes one JSON object with the client ID and one result per requested store ID. Diagnostics go to stderr. Treat a missing or malformed report, an unexpected client ID or a different set of IDs as a failed batch.
+
+| Exit | Results | Action |
+|---|---|---|
+| `0` | All sessions are `moved` or `existing` | Verify each session on the new host. |
+| `2` | At least one store `needs_reauthorization`, with no other failures | Keep its jobs paused until its merchant opens the app. The script continues through the other stores. |
+| `1` | An `unmatched` ID, `conflict`, `error` or aborted run | Check the installation and client ID, resolve conflicting pairs, or back off on 429 and 5xx responses. This takes precedence over exit 2. |
+
+**Gate jobs per store.** Even exit 0 only confirms session storage. For each moved or existing session, use `unauthenticated.admin(shop)` on the new host to check the shop and installation, then confirm a refresh and a second read succeed. Record that verification before releasing the store's offline jobs. Shopify's IP allowlist applies to the Admin API calls.
 
 If you lose an exchange response, [retry the same request](https://shopify.dev/docs/apps/build/authentication-authorization/migrate-to-expiring-offline-access-tokens#recover-a-lost-migration-response) with the original token within seven days. Recovery ends when the pair is refreshed or a later acquisition retires it. Save the returned expiry times. If Shopify returns `invalid_subject_token`, acquire fresh authorization.
 
-Some stores can't be moved by any run. Gadget can list a store as installed after Shopify stopped accepting its token, such as a store that uninstalled the app while its webhook was lost. Shopify refuses the exchange for those. The script records each one, goes on to the next store, and prints the list at the end. A store on that list gets tokens again when its merchant opens the new app, and until then `unauthenticated.admin` has no session for it, so skip it in background jobs. Without the catch, the first such store ends the run, it never gets a session, and every later run stops at the same store with the ones after it never reached.
+Some stores can't be moved by any run. Gadget can list a store as installed after Shopify stopped accepting its token, such as a store that uninstalled the app while its webhook was lost. Shopify refuses the exchange for those. The script reports each of these stores as `needs_reauthorization` and continues. A store on that list gets tokens again when its merchant opens the new app, and until then `unauthenticated.admin` has no session for it, so skip it in background jobs. Without the catch, the first such store ends the run, it never gets a session, and every later run stops at the same store with the ones after it never reached.
 
 If a run stops after saving the session, rerun the same batch. The script clears Gadget's copy only when the session still matches. If a merchant visit created a different session, stop refresh jobs and verify the new session through its next refresh before retiring the old copy. If a late exchange in Gadget won, follow the repair steps above. Never clear either copy solely because a session row exists.
 

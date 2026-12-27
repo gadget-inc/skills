@@ -64,7 +64,7 @@ Use these when the inventory lists the feature:
 
 ## Rules that hold in every step
 
-- **Keep every source ID.** Preserve Gadget IDs as strings or big integers. When destination IDs differ, translate relationships through the saved mapping. Shopify resources keep their Shopify IDs.
+- **Keep every source ID.** Preserve Gadget IDs as strings or big integers. When destination IDs differ, translate relationships through the saved mapping. Shopify resources keep their Shopify IDs. Before deleting imports, [verify the final export independently](references/data-export.md#reconcile-custom-records-before-committing), including parent IDs and content checksums. Stop if a deletion would discard a destination edit.
 - **Database writes go in one transaction, and outside calls happen after it commits.** That was the split between `run` and `onSuccess`.
 - **Every write from Shopify checks `updated_at`.** Shopify doesn't deliver webhooks in order, so a write without the check can replace new data with old.
 - **Scope store-owned data to one store.** Take the store from a verified session token or webhook, never from the request body. Confirm genuinely shared data against the model and access rules before allowing cross-store reads.
@@ -80,7 +80,7 @@ Use these when the inventory lists the feature:
 Plan around these. They are true today and may change:
 
 - **No direct database access.** Records leave through **Settings** > **Data export**, which copies the models and fields you choose to your Postgres, a ZIP, or S3-compatible storage, and uploaded files to a ZIP or S3. It has no row filters and leaves out password hashes, so for those, and for a changes-only catch-up, use the Internal API script in [references/data-export.md](references/data-export.md).
-- **No one-step token handoff.** Choose one client ID and an explicit batch of store IDs. Read the current tokens through the Internal API and verify the saved pair before clearing Gadget's refresh token, in the order [references/shopify-tokens.md](references/shopify-tokens.md) gives. Public apps can use application-only access tokens for background work instead, which retire nothing Gadget holds.
+- **No one-step token handoff.** Choose one client ID and an explicit batch of store IDs. Read the current tokens through the Internal API and verify the saved pair before clearing Gadget's refresh token, in the order [references/shopify-tokens.md](references/shopify-tokens.md) gives. Check the per-store report. Exit 2 means a merchant must reauthorize. Release offline jobs only after a successful read, refresh and second read for that store. Public apps can use application-only access tokens for background work instead, which retire nothing Gadget holds.
 - **No secret values.** `ggt var get` reads non-secret environment variables only. Get secret values from the service that issued them. `ggt var list` prints every name, secrets included, so compare it with the names on the new host before the switch.
 - **No sessions.** Every signed-in user of a web app signs in again. Password hashes do move: they are standard bcrypt ([references/users-and-auth.md](references/users-and-auth.md)).
 

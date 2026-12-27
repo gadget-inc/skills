@@ -124,7 +124,7 @@ Computed views, the `.gelly` files in `api/views` and the queries passed to `api
 
 ## Move sequences after loading
 
-Keep writes to imported tables paused until the final load completes. A gap above the highest exported ID can still collide with Gadget's next ID, especially after deletes or a filtered export. With all writers stopped, run this once per table that uses a positive, increment-by-one Postgres sequence. Run it after the final load and before removing stale imports or starting workers. Shopify resource IDs come from Shopify.
+Keep writes to imported tables paused until the final load completes. A gap above the highest exported ID can still collide with Gadget's next ID, especially after deletes or a filtered export. With all writers stopped, run the following for each positive, increment-by-one Postgres sequence just before final reconciliation and again after it commits. The first pass accounts for IDs about to be deleted. The second covers new IDs. Start workers only after both passes. Shopify resource IDs come from Shopify.
 
 ```sql
 -- in db/after_import.sql

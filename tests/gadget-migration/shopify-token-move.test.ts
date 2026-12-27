@@ -70,6 +70,13 @@ const lines = (file: string) => (existsSync(file) ? readFileSync(file, "utf8").s
 const sessions = (dir: string) => JSON.parse(readFileSync(join(dir, "sessions.json"), "utf8"));
 const refused = (shops: string[]) => JSON.stringify(Object.fromEntries(shops.map((shop) => [`${shop}.myshopify.com`, 401])));
 
+function expectReport(result: ReturnType<typeof run>, statuses: Record<string, string>) {
+  const stores = Object.entries(statuses).map(([id, status]) =>
+    status === "unmatched" ? { id, status } : { id, shop: `${id}.myshopify.com`, status }
+  );
+  assert.deepEqual(JSON.parse(result.stdout), { clientId: "client-id-123", stores });
+}
+
 after(() => workDirs.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
 
 describe("the token move script in shopify-tokens.md", () => {
@@ -109,7 +116,7 @@ describe("the token move script in shopify-tokens.md", () => {
     ]);
     const result = run(dir, { MOVE_SHOP_IDS: "a,b,d", FAKE_EXTRA_ROWS: "1" });
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /shop IDs: b, d/);
+    expectReport(result, { a: "moved", b: "unmatched", d: "unmatched" });
     assert.deepEqual(Object.keys(sessions(dir)), ["offline_a.myshopify.com"]);
     assert.deepEqual(lines(join(dir, "updates.log")), [{ id: "a", changes: { refreshToken: null } }]);
     assert.deepEqual(lines(join(dir, "fetches.log")), []);
@@ -142,6 +149,7 @@ describe("the token move script in shopify-tokens.md", () => {
     const result = run(dir, { FAKE_ROTATE: "a" });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /Conflicting session/);
+    expectReport(result, { a: "conflict" });
     assert.deepEqual(lines(join(dir, "updates.log")), []);
   });
 
@@ -159,11 +167,11 @@ describe("the token move script in shopify-tokens.md", () => {
   it("keeps going when Shopify refuses one store, and lists that store at the end", () => {
     const dir = project([nonExpiring("a"), nonExpiring("b"), nonExpiring("c")]);
     const result = run(dir, { FAKE_TOKEN_STATUS: refused(["b"]) });
-    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.status, 2, result.stderr);
     // the stores before and after the refused one both moved
     assert.deepEqual(Object.keys(sessions(dir)).sort(), ["offline_a.myshopify.com", "offline_c.myshopify.com"]);
     assert.match(result.stderr, /failed b\.myshopify\.com: Shopify requires reauthorization/);
-    assert.match(result.stdout, /1 stores need their merchant to open the app: b\.myshopify\.com/);
+    expectReport(result, { a: "moved", b: "needs_reauthorization", c: "moved" });
   });
 
   it("gets past the refused store on every rerun instead of stopping at it", () => {
@@ -173,10 +181,9 @@ describe("the token move script in shopify-tokens.md", () => {
 
     // c works on the second run. The run must reach it although b, which comes first, is still refused
     const rerun = run(dir, { FAKE_TOKEN_STATUS: refused(["b"]) });
-    assert.equal(rerun.status, 0, rerun.stderr);
+    assert.equal(rerun.status, 2, rerun.stderr);
     assert.deepEqual(Object.keys(sessions(dir)).sort(), ["offline_a.myshopify.com", "offline_c.myshopify.com"]);
-    assert.match(rerun.stdout, /skip a\.myshopify\.com: the new app already has a session/);
-    assert.match(rerun.stdout, /1 stores need their merchant to open the app: b\.myshopify\.com/);
+    expectReport(rerun, { a: "existing", b: "needs_reauthorization", c: "moved" });
   });
 
   it("exits with 1 and names the store when a token request fails with another status, after moving the rest", () => {
@@ -185,7 +192,26 @@ describe("the token move script in shopify-tokens.md", () => {
     assert.equal(result.status, 1);
     assert.deepEqual(Object.keys(sessions(dir)), ["offline_b.myshopify.com"]);
     assert.match(result.stderr, /failed a\.myshopify\.com: token request for a\.myshopify\.com failed with 429/);
-    assert.match(result.stdout, /1 stores failed with another error: a\.myshopify\.com/);
+    expectReport(result, { a: "error", b: "moved" });
+  });
+
+  it("reports incomplete when every exchange is refused, and succeeds on a clean retry", () => {
+    const dir = project([nonExpiring("a"), nonExpiring("b")]);
+    const refusedBatch = run(dir, { FAKE_TOKEN_STATUS: refused(["a", "b"]) });
+    assert.equal(refusedBatch.status, 2);
+    assert.deepEqual(sessions(dir), {});
+    expectReport(refusedBatch, { a: "needs_reauthorization", b: "needs_reauthorization" });
+    const retry = run(dir);
+    assert.equal(retry.status, 0);
+    expectReport(retry, { a: "moved", b: "moved" });
+  });
+
+  it("gives errors precedence over reauthorization and still processes later stores", () => {
+    const dir = project([nonExpiring("a"), nonExpiring("b"), expiring("c")]);
+    const result = run(dir, { FAKE_TOKEN_STATUS: JSON.stringify({ "a.myshopify.com": 401, "b.myshopify.com": 503 }) });
+    assert.equal(result.status, 1);
+    expectReport(result, { a: "needs_reauthorization", b: "error", c: "moved" });
+    assert.deepEqual(Object.keys(sessions(dir)), ["offline_c.myshopify.com"]);
   });
 
   it("never prints a token", () => {
@@ -204,7 +230,7 @@ describe("the token move script in shopify-tokens.md", () => {
 
     const rerun = run(dir);
     assert.equal(rerun.status, 0, rerun.stderr);
-    assert.match(rerun.stdout, /skip a\.myshopify\.com/);
+    expectReport(rerun, { a: "existing", b: "moved" });
     assert.deepEqual(lines(join(dir, "updates.log")), [
       { id: "a", changes: { refreshToken: null } },
       { id: "b", changes: { refreshToken: null } },
@@ -229,10 +255,10 @@ describe("the token move script in shopify-tokens.md", () => {
   it("lists a store whose refresh token Shopify already rejected, without sending its dead token anywhere", () => {
     const dir = project([{ ...nonExpiring("a"), accessTokenExpiresAt: "2026-11-09T09:00:00.000Z" }]);
     const result = run(dir);
-    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.status, 2, result.stderr);
     assert.deepEqual(sessions(dir), {});
     assert.deepEqual(lines(join(dir, "fetches.log")), []);
-    assert.match(result.stdout, /1 stores need their merchant to open the app: a\.myshopify\.com/);
+    expectReport(result, { a: "needs_reauthorization" });
   });
 
   it("moves every store when there are more than one page of them", () => {
@@ -240,6 +266,7 @@ describe("the token move script in shopify-tokens.md", () => {
     const result = run(dir);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(Object.keys(sessions(dir)).length, 120);
+    expectReport(result, Object.fromEntries(Array.from({ length: 120 }, (_, i) => [`s${i}`, "moved"])));
     assert.equal(lines(join(dir, "updates.log")).length, 120);
   });
 });

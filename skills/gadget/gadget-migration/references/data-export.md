@@ -60,7 +60,7 @@ From S3, decompress `data.sql.gz` first. Use another schema, such as `gadget_exp
 Data export notes each model's highest id when it starts, then reads rows in id order from a read replica. A row created after that is missing, a row changed after its read is stale, and the replica can lag behind. So export twice:
 
 1. **First export,** while Gadget still runs. Note the time a few minutes before it starts, to allow for replica lag, in case you need the Internal API catch-up. Load it, and rehearse the load until it's routine.
-2. **Final export,** after writes to Gadget stop and its queue drains ([cutover.md](cutover.md)). Let the replica catch up, export into a new schema, load it with the same script, and compare the ids in each table with the export's.
+2. **Final export,** after writes to Gadget stop and its queue drains ([cutover.md](cutover.md)). Let the replica catch up, export into a new schema, and [check it against an independent read](#reconcile-custom-records-before-committing) before applying it.
 
 ## Load the records
 
@@ -84,7 +84,7 @@ from :"export_schema".widget
 on conflict (gadget_source_id) do update
   set shop_id = excluded.shop_id, name = excluded.name, sku = excluded.sku, updated_at = excluded.updated_at
   -- keeps a row the new app changed after the export
-  where widget.updated_at < excluded.updated_at;
+  where widget.shop_id = excluded.shop_id and widget.updated_at < excluded.updated_at;
 ```
 
 The `where` clause keeps the final load from putting Gadget's older copy over a row the new app changed, but only if the new app moved `updated_at` when it changed the row. If the new app updates record 42 at 11:10 with plain SQL that leaves `updated_at` at 09:00, the 11:20 final load writes Gadget's 10:05 copy over the change. Gadget set `updatedAt` to `statement_timestamp()` on every update and upsert, and the new app has to do the same. Prisma's `@updatedAt` covers only the writes Prisma makes. For every other writer, set `updated_at` in the update or add a trigger. Either way, give `created_at` and `updated_at` a default of `now()`, because Gadget set both and the schema files list neither.
@@ -110,18 +110,105 @@ for each row execute function set_updated_at();
 
 **Skip rows the new app deleted.** The `where` clause can't protect a row that no longer exists: a record the new app deleted before the final load has no row for `on conflict` to find, so the load inserts it again. If the new app deletes rows of this model before then, save each deleted row’s non-null `gadget_source_id` in a table such as `deleted_widget`, from the code that deletes or with an `after delete` trigger, and add `where id::bigint not in (select id from deleted_widget)` after `from :"export_schema".widget`.
 
-**Remove the records Gadget deleted.** Keep the IDs you imported from Gadget. For a first load into an empty table, use the first export as that list. If you skipped rows, loaded more batches or started with a populated table, record the IDs you actually imported in a separate staging table and use that instead.
+### Reconcile custom records before committing
 
-Only compare those IDs with a completed final export containing every surviving ID for the same model and stores. A changes-only catch-up cannot supply this list. Preview the candidates with a `select` using the same conditions before deleting them. Pass both schema names to `psql`.
+A line can move to another sheet without changing the line count or the total. A foreign key check still passes if both sheets exist. Comparing the destination to the file you just loaded misses a wrong sheet in that file.
+
+1. Keep the **imported baseline**. For a first load into an empty table, keep the first export. If you skipped records or loaded several batches, save the version actually imported for each ID, including its store, parent IDs, fields and timestamps. Keep these values separate from later destination edits.
+2. Stop Gadget writes, drain jobs and wait for the replica to catch up. Take a complete final export for the same environment, model and stores. **Read Gadget again independently** into a separate schema, for example with the [Internal API](#export-with-the-internal-api) without a time filter. Confirm both reads completed and covered the intended stores, including any with zero survivors. Keep the three schemas read-only. A copy of the final file or the ZIP's row totals cannot serve as the independent read.
+3. Build a **source manifest** from that second read. Include each record's source ID, store, every parent source ID and a checksum of its normalized fields. Match the export and destination against it in both directions. Preserve nulls, zeroes, decimal precision and timestamp precision. Normalize values that the two export paths represent differently before comparing them.
+4. Review the IDs missing from the final export. Delete only imported rows that still match their baseline. If the destination changed a row Gadget deleted, stop and resolve the conflict. Keep a record of authorized local edits and deletions and apply those exceptions to the expected destination only after checking the source. Never regenerate the baseline from the edited destination.
+
+This example checks a complete final export and loads it in one transaction. It stops on any unresolved difference, including a newer destination edit. The widget's only parent is its Shopify store, whose ID stays the same. For a remapped parent such as a count sheet, include `sheet` in the source checksum and look up its original ID in the destination with a left join on **both** store and destination sheet ID. Include that source ID in the destination checksum. Reject missing mappings. Add every field you migrate to both projections.
 
 ```sql
--- in scripts/delete-widgets.sql
--- psql "$DATABASE_URL" -1 -v ON_ERROR_STOP=1 -v first_schema=gadget_export_first -v export_schema=gadget_export_final -f scripts/delete-widgets.sql
-delete from widget
-using :"first_schema".widget as imported
-where widget.gadget_source_id = imported.id::bigint
-  and not exists (select 1 from :"export_schema".widget as final where final.id::bigint = widget.gadget_source_id);
+-- in scripts/reconcile-widgets.sql
+-- Run with psql -1 -v ON_ERROR_STOP=1. Keep load-widgets.sql beside this file.
+set transaction isolation level repeatable read;
+set local time zone 'UTC';
+lock table widget in share row exclusive mode;
+select :'manifest_schema' in (:'first_schema', :'export_schema')
+    or :'first_schema' = :'export_schema' as reused_schema \gset
+\if :reused_schema
+  do $$ begin raise exception 'Use three separate exports'; end $$;
+\endif
+
+-- Compare source IDs, including each parent ID, before touching the destination.
+create temp table widget_manifest on commit drop as
+select batch, id::bigint as source_id, shop::bigint as shop_id,
+       sha256(convert_to(jsonb_build_array(name, sku,
+         "createdAt", "updatedAt")::text, 'UTF8')) as checksum
+from (
+  select 'first' as batch, id, shop, name, sku, "createdAt", "updatedAt" from :"first_schema".widget
+  union all
+  select 'final', id, shop, name, sku, "createdAt", "updatedAt" from :"export_schema".widget
+  union all
+  select 'source', id, shop, name, sku, "createdAt", "updatedAt" from :"manifest_schema".widget
+) as exports;
+alter table widget_manifest add primary key (batch, source_id), alter column shop_id set not null;
+
+create temp view widget_target as
+select gadget_source_id as source_id, shop_id,
+       sha256(convert_to(jsonb_build_array(name, sku,
+         created_at, updated_at)::text, 'UTF8')) as checksum
+from widget where gadget_source_id is not null;
+
+do $$
+declare conflict_id bigint;
+begin
+  select source_id into conflict_id
+  from (select * from widget_manifest where batch = 'source') s
+  full join (select * from widget_manifest where batch = 'final') f using (source_id)
+  where (s.source_id, s.shop_id, s.checksum) is distinct from (f.source_id, f.shop_id, f.checksum)
+  limit 1;
+  if found then raise exception 'Final export differs from Gadget for widget %', conflict_id; end if;
+end $$;
+
+-- Only rows that still match their imported version are safe to delete.
+create temp table widget_deletes on commit drop as
+select b.source_id, b.shop_id, b.checksum
+from widget_manifest b
+where b.batch = 'first' and not exists (
+  select from widget_manifest s where s.batch = 'source' and s.source_id = b.source_id
+);
+
+do $$
+declare conflict_id bigint;
+begin
+  select source_id into conflict_id from widget_deletes b join widget_target t using (source_id)
+  where (t.shop_id, t.checksum) is distinct from (b.shop_id, b.checksum) limit 1;
+  if found then raise exception 'Destination changed before delete for widget %', conflict_id; end if;
+end $$;
+
+delete from widget w using widget_deletes d
+where w.gadget_source_id = d.source_id and w.shop_id = d.shop_id;
+
+\ir load-widgets.sql
+
+-- Read the actual destination again, including all previously imported IDs in scope.
+do $$
+declare conflict_id bigint;
+begin
+  select source_id into conflict_id
+  from (select * from widget_manifest where batch = 'source') s
+  full join (select * from widget_target where source_id in (select source_id from widget_manifest)) t
+    using (source_id)
+  where (s.source_id, s.shop_id, s.checksum) is distinct from (t.source_id, t.shop_id, t.checksum)
+  limit 1;
+  if found then raise exception 'Destination differs from Gadget for widget %', conflict_id; end if;
+end $$;
+drop view pg_temp.widget_target;
 ```
+
+Save `load-widgets.sql` and `reconcile-widgets.sql` together. Pause destination writers for this step. Run the reconciliation instead of running the final upsert separately. A disagreement aborts the transaction and reports a source ID.
+
+```sh
+psql "$DATABASE_URL" -X -1 -v ON_ERROR_STOP=1 \
+  -v first_schema=gadget_export_first -v export_schema=gadget_export_final \
+  -v manifest_schema=gadget_source_check -f scripts/reconcile-widgets.sql
+```
+
+The example requires a full export. A changes-only export cannot prove a deletion. For a partial catch-up, check each changed row against the independent read, apply the changes and compare the complete result against the manifest before committing. Use the complete manifest to identify deletions. If you cannot confirm its scope or completeness, leave those rows in place. For related tables, run all checks in one transaction, delete children first and load parents first. Reconcile Shopify-owned records from Shopify.
 
 ## Export with the Internal API
 
@@ -247,7 +334,7 @@ Three models are not Shopify's data, so Shopify can't give them back:
 - **Changing models during an export.** A schema change fails it, so export again without changing models or fields. For a read timeout, export fewer models at a time. A failed PostgreSQL export is usually the hostname, credentials, CA, or permission to create schemas on the writable primary.
 - **Loading with plain inserts.** The final load and a restarted Internal API export both repeat rows. Upsert on `gadget_source_id`.
 - **Treating the first export as final.** Records changed during it are stale or missing. Export again after writes stop.
-- **Deleting against a partial id list.** A changes-only catch-up, or an export that stopped partway, lists live records as missing, and the delete removes them.
+- **Deleting against a partial ID list.** An incomplete export makes live records look deleted. Verify the final export independently and check destination rows against their imported versions before deleting anything.
 - **Forgetting the sequence.** After the final load with preserved IDs, advance the sequence before allowing writes ([schema-mapping.md](schema-mapping.md)).
 
 ## Related references
