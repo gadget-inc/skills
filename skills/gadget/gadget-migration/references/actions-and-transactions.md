@@ -124,6 +124,16 @@ The `jobId` is what drops the repeat, so don't set `removeOnComplete: true` on t
 - **`api.transaction(async () => { ... })`** in an `onSuccess`, a route, or a non-transactional action is a transaction you opened yourself. It becomes one `$transaction` or one `begin` and `commit` pair, and it had the same 8-second limit.
 - **Bulk actions** such as `api.widget.bulkCreate([...])` ran the action once per record, each in its own transaction, and reported errors per record. One failed record left the others saved, which is what a loop of separate transactions gives you.
 
+## Test the action through its helpers
+
+Follow the code from the trigger through the queries to the side effect. For example, a product action runs a helper in `onSuccess` only when `record.changed("body")`. The helper reads `api.allowedTag.findMany({ first: 250 })` once. A port that reads every keyword can tag products the original skipped.
+
+- Seed 251 distinct keywords. Capture the actual first page on Gadget and use the last included keyword and the excluded one in a description. If there is no explicit sort, verify the order before choosing one. Bulk input order can differ from assigned ID order.
+- Check the model and access filters. In this example, keywords are shared across stores and the product write belongs to one store. Test both scopes.
+- Compare the queued payloads with mixed case, punctuation and an existing tag. This helper lowercases words for matching but checks existing tags with exact case. An unchanged body or a failed transaction should enqueue nothing.
+
+If the caller follows `nextPage()`, test that matches on the second page survive too. A page size alone doesn't establish a limit on the whole operation.
+
 ## The rest of the action context
 
 | Gadget | Replacement |

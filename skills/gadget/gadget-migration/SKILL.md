@@ -20,6 +20,8 @@ node path/to/skills/gadget-migration/scripts/inventory.ts . > MIGRATION_INVENTOR
 
 `scripts/inventory.ts` needs Node 22.18+ or 23.6+ and no dependencies. It lists every model with its field types, a suggested table name, which fields to export and which Shopify can backfill, the fields that need extra steps, relationships, computed views, actions with their triggers, `api.enqueue` calls and their options, scheduled actions, HTTP routes, roles and Gelly filters, frontend hooks, every extension with its type, environment variables, and the webhook topics and URLs in `shopify.app.toml`. Each section names the reference below that covers it. It scans code as text, so confirm what it reports against the code. When it can't read something, it lists that under **Completeness** and exits with 1, so cover those parts by hand.
 
+Follow the actions into their helpers. For each query under **Query page sizes**, check whether the caller reads more pages and which records it uses. Compare both apps with one more record than fits on a page. Record any ordering assumption and check [which changes trigger jobs](references/actions-and-transactions.md#test-the-action-through-its-helpers).
+
 ## Order of work
 
 1. **Choose the platform.** Each part of the app needs a replacement: database, job queue, scheduler, sign-in, file storage, email, search. Put the database in the same region as the servers: Gadget ran them side by side, so code that makes many small queries per request pays a longer round trip on each one when they are apart. Once it's chosen, read [references/platforms/common.md](references/platforms/common.md) and the platform's file below, and run `scripts/preflight.ts` on the new app after each step.
@@ -30,7 +32,7 @@ node path/to/skills/gadget-migration/scripts/inventory.ts . > MIGRATION_INVENTOR
 6. **Rebuild the Shopify connection.** [references/shopify-signatures.md](references/shopify-signatures.md), [references/shopify-webhooks.md](references/shopify-webhooks.md), [references/shopify-sync.md](references/shopify-sync.md), [references/shopify-tokens.md](references/shopify-tokens.md)
 7. **Replace the frontend client.** [references/frontend.md](references/frontend.md)
 8. **Move users and sign-in.** [references/users-and-auth.md](references/users-and-auth.md)
-9. **Cut over.** [references/cutover.md](references/cutover.md). Read it before step 1 as well: its "Before the day" list has work that takes days, such as Shopify's IP allowlist, the email sending domain, and the URLs other services call.
+9. **Cut over.** Read [references/cutover.md](references/cutover.md) before step 1 to plan for IP allowlists, email domains and external callers. Rehearse [moving back](references/cutover.md#moving-back) with a record created on the new host, then repeat the import and check that you still have one copy.
 
 Read the platform's reference alongside the steps. Each has checks to run, the errors you'll see and their fixes, and complete config and worker files, with links to Gadget's guide for that platform. Start with [references/platforms/common.md](references/platforms/common.md), which covers the pitfalls every host shares. Each vendor publishes its own skill for platform basics; load it alongside ours, which covers only what changes because the app came from Gadget:
 
@@ -62,10 +64,10 @@ Use these when the inventory lists the feature:
 
 ## Rules that hold in every step
 
-- **Keep every record id.** Gadget ids are numbers sent as strings, and records in Shopify models use Shopify's ids. Relationships point at them.
+- **Keep every source ID.** Preserve Gadget IDs as strings or big integers. When destination IDs differ, translate relationships through the saved mapping. Shopify resources keep their Shopify IDs.
 - **Database writes go in one transaction, and outside calls happen after it commits.** That was the split between `run` and `onSuccess`.
 - **Every write from Shopify checks `updated_at`.** Shopify doesn't deliver webhooks in order, so a write without the check can replace new data with old.
-- **Every query is scoped to one store.** Take the store from a verified session token or webhook header, never from the request body.
+- **Scope store-owned data to one store.** Take the store from a verified session token or webhook, never from the request body. Confirm genuinely shared data against the model and access rules before allowing cross-store reads.
 - **Every job can run twice.** Queues retry, and Shopify resends webhooks.
 - **Only one app holds a store's Shopify tokens at a time.** Two apps refreshing the same store retire each other's tokens, and on API version 2026-04 and later an automatic exchange on eligible connections can revoke a copied non-expiring token.
 - **The new app is the same Shopify app.** It runs with the `client_id` and secret merchants already installed. A new Shopify app has no installs.

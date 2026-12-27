@@ -73,6 +73,8 @@ alter table widget add column gadget_source_id bigint unique;
 
 Skip that migration if you used the Prisma schema in [schema-mapping.md](schema-mapping.md), which already includes the column. Load parents before children. The script below preserves IDs while destination writes are paused. For a staged move, use the [separate ID mapping](schema-mapping.md#move-sequences-after-loading) from the first load.
 
+After a rollback, [link records copied back to Gadget](cutover.md#link-a-record-created-after-the-switch) before loading again. A destination record can now have a different Gadget ID. Keep the source ID unique and allow it to differ from the primary key.
+
 ```sql
 -- in scripts/load-widgets.sql
 -- run with: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -v export_schema=gadget_export_first -f scripts/load-widgets.sql
@@ -87,14 +89,15 @@ on conflict (gadget_source_id) do update
 
 The `where` clause keeps the final load from putting Gadget's older copy over a row the new app changed, but only if the new app moved `updated_at` when it changed the row. If the new app updates record 42 at 11:10 with plain SQL that leaves `updated_at` at 09:00, the 11:20 final load writes Gadget's 10:05 copy over the change. Gadget set `updatedAt` to `statement_timestamp()` on every update and upsert, and the new app has to do the same. Prisma's `@updatedAt` covers only the writes Prisma makes. For every other writer, set `updated_at` in the update or add a trigger. Either way, give `created_at` and `updated_at` a default of `now()`, because Gadget set both and the schema files list neither.
 
-A trigger that always writes the current time breaks the load instead: it stamps each loaded row with the time of the load, so the final load skips a change Gadget made between the first export and the first load. This one fills in `updated_at` only when an update changed the row and left the column alone:
+A trigger that always writes the current time can hide a Gadget edit made between the first export and the first load. Preserve the timestamp supplied by the import. Linking an ID during rollback must also leave the timestamp alone, or the next import can skip a newer edit from Gadget.
 
 ```sql
 -- in db/migrations/widget_updated_at.sql
 create function set_updated_at() returns trigger language plpgsql as $$
 begin
-  -- the load sets updated_at itself
-  if new.updated_at is not distinct from old.updated_at and new is distinct from old then
+  -- Ignore changes to the mapping alone. The load sets updated_at itself.
+  if new.updated_at is not distinct from old.updated_at
+     and (to_jsonb(new) - 'gadget_source_id') is distinct from (to_jsonb(old) - 'gadget_source_id') then
     new.updated_at := statement_timestamp();
   end if;
   return new;

@@ -70,6 +70,32 @@ describe("inventory.ts reads the Shopify fields of a model", () => {
   });
 });
 
+describe("inventory.ts reports page sizes for review", () => {
+  it("finds a literal limit in a helper and distinguishes an explicitly sorted paginated read", () => {
+    const { status, stdout } = inventory({
+      "api/models/product/utils.ts": `// api.tag.findMany({ first: 999 })
+        const tags = await api.allowedTag.findMany({ first: 250 });
+        let page = await api.internal.product.findMany({ first: 30, sort: { id: "Ascending" } });
+        while (page.hasNextPage) page = await page.nextPage();`,
+    });
+    assert.equal(status, 0);
+    const pages = section(stdout, "Query page sizes");
+    assert.match(pages, /api\/models\/product\/utils\.ts:2.*api\.allowedTag\.findMany.*first: 250.*no explicit sort/);
+    assert.match(pages, /utils\.ts:3.*api\.internal\.product\.findMany.*first: 30/);
+    assert.doesNotMatch(pages, /999|first: 30.*no explicit sort/);
+  });
+
+  it("ignores nested values, spreads, strings and unrelated clients", () => {
+    const { stdout } = inventory({
+      "api/helper.ts": `api.x.findMany({ filter: { first: 3 } });
+        api.y.findMany({ first: 2, ...options });
+        const text = "api.x.findMany({ first: 100 })";
+        other.model.findMany({ first: 25 });`,
+    });
+    assert.equal(section(stdout, "Query page sizes"), "");
+  });
+});
+
 describe("inventory.ts finds api.enqueue calls", () => {
   it("in routes, shared code, and frontend files, with the file and line", () => {
     const call = "await api.enqueue(api.example, {});";

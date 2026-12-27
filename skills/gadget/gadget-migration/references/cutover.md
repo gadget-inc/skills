@@ -11,6 +11,7 @@ Each of these has broken a cutover that got the order right:
 - **Use the same Shopify app.** The new app runs with the `client_id` and client secret of the app merchants already installed. Run `shopify app config link` in the new project and pick that app. A new Shopify app has no installs, and every merchant would have to install again.
 - **Copy the whole `extensions` folder into the new project** before its first `shopify app deploy`, each extension with its `shopify.extension.toml`. That includes the ones that never call Gadget: Shopify Functions, theme app extensions with no fetch, and web pixels. A deploy releases only the extensions in the project it runs from, and the new version replaces the old one on every store, so a discount Function left behind stops applying at checkout. The CLI lists the extensions it will remove and asks before it releases, so read that list. Never pass `--allow-deletes` on this deploy: it removes them without asking. The inventory lists every extension with its type. Storefront apps also need [declared network access](#declare-network-access), or Shopify rejects the deploy.
 - **Rehearse on a development store with a separate Shopify app.** Install the new code there, send it real webhooks, and run the token script from [shopify-tokens.md](shopify-tokens.md) against it once.
+- If `ggt shopify connect` reports a missing Shopify identity, reconnect the developer account in Gadget's Shopify connection settings for the rehearsal environment. Signing in to Shopify CLI alone can leave Gadget without an identity. Verify the client ID and store before installing.
 - **Set production environment variables on the new host**, including the values Gadget supplied (`GADGET_APP_URL` and the rest in [frontend.md](frontend.md)). `ggt var get` can't read secret values, so collect those from the services that issued them. `ggt var list --app my-app --env production` prints the name of every variable, secrets included, so compare its output with the names set on the new host. A variable that is missing rarely fails loudly: a Slack notification whose webhook URL isn't set just stops arriving.
 - **Use Gadget's Shopify API version.** Set the template's `apiVersion` in `app/shopify.server.ts`, and `api_version` under `[webhooks]` in `shopify.app.toml`, to the version the inventory reports. Shopify renames and removes fields between versions, so a version change during the move breaks queries and webhook handlers that were never touched. Upgrade afterwards, as its own change.
 - **Run database migrations and time a full export and load,** which step 9 repeats. Note when the first export started, in case you catch up with the Internal API script in [data-export.md](data-export.md).
@@ -85,6 +86,7 @@ This is separate from the `network_access` capability in a checkout UI extension
 ## Never do these during a move
 
 - **Uninstall a store from the Gadget editor.** It revokes the app's access to the store, and the new app is the same Shopify app.
+- **Redeploy Gadget's saved TOML to clear a mismatch warning.** After the switch, compare Shopify's active app version with the destination configuration, including the client ID, app URL, redirects, proxy and webhook URLs. If those match, keep the old TOML for rollback. Deploying it would route traffic back to Gadget.
 - **Deploy from the Gadget editor after the switch.** On framework 1.7 and later, an editor deploy runs `shopify app deploy` with Gadget's `shopify.app.toml`, which points webhooks and app URLs back at Gadget and registers per-store subscriptions again. If Gadget's code has to change after the switch, deploy it with `ggt deploy`, which doesn't run `shopify app deploy`.
 - **Change Shopify models or webhook triggers in Gadget after the switch.** On framework versions before 1.7, a deploy with those changes registers per-store subscriptions again.
 - **Delete the Gadget app before per-store subscriptions are gone.** Deleting the app doesn't remove them from Shopify.
@@ -156,17 +158,39 @@ Gadget registers a store's subscriptions again if it sees that store reinstall t
 
 ## Moving back
 
-Decide before the switch what moving back means, because each step undoes differently:
+Save the working Shopify configuration and extension version before the switch. To move back, pause writes, jobs, schedules and token refreshes on the new host. Keep Gadget's side effects disabled until records and subscriptions agree. Hold incoming events for replay.
 
 | Step | To undo it |
 |---|---|
 | Webhooks and URLs | Deploy the old `shopify.app.toml` again. On framework 1.7 and later, a deploy from the Gadget editor does this |
 | Tokens | Stores the new app holds a session for have had Gadget's refresh token retired, whether the session came from step 8 or from a merchant who opened the new app after step 6. Copy the new app's current tokens back to the `shopifyShop` record and stop the new app from refreshing, or wait for the merchant to open the app in Gadget, which gets new tokens then |
 | Scheduled work and the off switch | Turn the Gadget scheduler triggers back on, deploy, and clear the off switch variable |
-| Records written in the new app | Not in Gadget. Export them from the new database and write them back through the API |
+| Records written in the new app | Reconcile creates, updates and confirmed deletes through the Internal API in the affected stores. Use the [ID mapping](#link-a-record-created-after-the-switch) for each custom model |
 | Per-store subscriptions | Choose **Register Webhooks** for every store on the Shopify connection's **Installs** page, then delete the new app's |
 
 Moving back is cheap only for stores the new app holds no session for. Step 8 gives every store one, and before it a store whose merchant has opened the new app already needs its tokens copied back.
+
+### Link a record created after the switch
+
+Suppose store `42` created widget `9001` on the destination. Its [source ID](data-export.md#load-the-records) is null. Gadget assigns it ID `104` when you copy it back.
+
+1. Log a stable key before creating the record in Gadget. Use an existing immutable unique key or include a value such as `move-a:widget:42:9001` in a unique field on the record. On retry, look up that key first. If the response was lost and you can't establish whether the create succeeded, stop. A matching name alone proves nothing.
+2. Verify the returned record's store, key and values. Save both IDs. For existing imports, use the mapped Gadget ID for updates and confirmed deletes. Resolve conflicting edits before writing.
+3. Run this parameterized query in a destination transaction. Bind the verified store ID, destination ID and Gadget ID in that order, here `[42, 9001, 104]`.
+
+```sql
+-- in scripts/link-rollback-widget.sql
+update widget
+set gadget_source_id = $3
+where shop_id = $1 and id = $2
+  and $3::bigint is not null
+  and (gadget_source_id is null or gadget_source_id = $3)
+returning id, gadget_source_id;
+```
+
+Commit only if exactly one row returns the expected pair. A different store or a conflicting mapping returns no row, and another row claiming the same Gadget ID violates the unique constraint. Roll back and investigate either failure. Check any `updated_at` trigger before running this query. Changing only the mapping should leave the business timestamp intact so the next load can compare edits correctly.
+
+Before switching again, use [separate destination IDs](schema-mapping.md#move-sequences-after-loading) for subsequent loads. Translate references in both directions, including foreign keys and queued arguments. Reload twice and check that Gadget `104` still resolves to destination `9001`, the values agree and each side has one copy.
 
 ## Moving stores in stages
 

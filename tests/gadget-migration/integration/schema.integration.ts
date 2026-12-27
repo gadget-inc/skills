@@ -222,8 +222,8 @@ describe("data-export.md", { skip }, () => {
     if (result.status !== 0) throw new Error(result.stderr || String(result.error));
     return result.stdout;
   }
-  const record = (id: number, name: string, updatedAt: string, sku: string | null = null) =>
-    JSON.stringify({ id: String(id), shop: "1", name, sku, createdAt: "2026-01-01T00:00:00.000Z", updatedAt });
+  const record = (id: number, name: string, updatedAt: string, sku: string | null = null, shop = "1") =>
+    JSON.stringify({ id: String(id), shop, name, sku, createdAt: "2026-01-01T00:00:00.000Z", updatedAt });
 
   // stages an Internal API export file the way the reference does, from a directory holding widget.ndjson
   function stage(lines: string[], stageSql = sql("data-export.md", "scripts/stage-widgets.sql")) {
@@ -287,16 +287,17 @@ insert into "widget" values (220, 1, 'from the dump', 'SKU-220', '2026-01-01T00:
     assert.throws(() => load(), /cannot affect row a second time/);
   });
 
+  // The separate-ID variant in schema-mapping.md omits the local key on both sides of the insert.
+  const mapped = sql("data-export.md", "scripts/load-widgets.sql")
+    .replace("(id, gadget_source_id,", "(gadget_source_id,")
+    .replace("select id::bigint, id::bigint,", "select id::bigint,");
+
   it("rejects a primary key collision and maps a staged import separately on retries", async () => {
     await admin.query(`${widget} values (1000001, 2, 'local', null, '2026-10-01')`);
     const incoming = [record(1_000_001, "imported", "2026-11-01T00:00:00Z")];
     assert.throws(() => apiLoad(incoming), /widget_pkey/);
     assert.deepEqual(await names([1_000_001]), { 1000001: "local" });
 
-    // The staged variant omits the local primary key on both sides of the insert.
-    const mapped = sql("data-export.md", "scripts/load-widgets.sql")
-      .replace("(id, gadget_source_id,", "(gadget_source_id,")
-      .replace("select id::bigint, id::bigint,", "select id::bigint,");
     apiLoad(incoming, mapped);
     apiLoad(incoming, mapped);
     const { rows } = await admin.query("select id, name from widget where gadget_source_id = 1000001");
@@ -304,6 +305,32 @@ insert into "widget" values (220, 1, 'from the dump', 'SKU-220', '2026-01-01T00:
     assert.notEqual(rows[0].id, "1000001");
     assert.equal(rows[0].name, "imported");
     assert.deepEqual(await names([1_000_001]), { 1000001: "local" });
+  });
+
+  it("links a rollback write only to the verified store and reimports it without duplicating it", async (t) => {
+    const link = sql("cutover.md", "scripts/link-rollback-widget.sql");
+    await admin.query(sql("data-export.md", "db/migrations/widget_updated_at.sql"));
+    t.after(async () => {
+      await admin.query("drop trigger widget_set_updated_at on widget; drop function set_updated_at()");
+    });
+    await admin.query("insert into shopify_shop (id, myshopify_domain) values (42, 'example-42.myshopify.com')");
+    await admin.query(`${widget} values (9001, 42, 'local', null, '2026-10-01'), (9002, 42, 'other', null, '2026-10-01')`);
+    assert.equal((await admin.query(link, [42, 9001, null])).rowCount, 0);
+    assert.equal((await admin.query(link, [7, 9001, 104])).rowCount, 0);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await admin.query(link, [42, 9001, 104]);
+      assert.deepEqual(result.rows, [{ id: "9001", gadget_source_id: "104" }]);
+    }
+    assert.equal((await admin.query(link, [42, 9001, 105])).rowCount, 0);
+    await assert.rejects(admin.query(link, [42, 9002, 104]), { code: "23505" });
+    assert.equal((await admin.query("select updated_at = '2026-10-01' as unchanged from widget where id = 9001")).rows[0].unchanged, true);
+
+    const incoming = [record(104, "edited in Gadget", "2026-11-01T00:00:00Z", null, "42")];
+    apiLoad(incoming, mapped);
+    apiLoad(incoming, mapped);
+    const { rows } = await admin.query("select id, shop_id, name from widget where gadget_source_id = 104 or id = 9001");
+    assert.deepEqual(rows, [{ id: "9001", shop_id: "42", name: "edited in Gadget" }]);
+    assert.deepEqual(await names([9002]), { 9002: "other" });
   });
 
   it("applies a later export, and never lets an older copy overwrite a newer row", async () => {

@@ -605,8 +605,21 @@ function describeJobOptions(src: Source, value: Value | undefined): string {
 }
 
 const enqueueLines: string[] = [];
+const pageLines: string[] = [];
 for (const file of codeFiles) {
   const src = await source(file);
+  // Helpers often fetch a single page before deciding whether to enqueue a job.
+  // Only the caller can tell us whether that page is the entire input.
+  for (const match of src.code.matchAll(/\bapi\s*\.\s*(?:internal\s*\.\s*)?[\w$]+\s*\.\s*findMany\s*\(/g)) {
+    const options = objectOf(src, callArguments(src, match.index! + match[0].length - 1)[0]);
+    if (!options || options.has("...")) continue;
+    const first = options.get("first");
+    if (!first) continue;
+    const size = resolve(src, first).text;
+    if (!/^\d+$/.test(size)) continue;
+    const query = match[0].slice(0, -1).replace(/\s/g, "");
+    pageLines.push(`${at(src, match.index!)} ${code(query)} requests ${code(`first: ${size}`)}${options.has("sort") ? "" : " with no explicit sort"}.`);
+  }
   if (!src.code.includes("enqueue")) continue;
   // const { enqueue: later } = api, or const later = api.enqueue
   const names = new Set(["enqueue"]);
@@ -643,6 +656,14 @@ say(`| Action | What to carry over |`);
 say(`|---|---|`);
 actionRows.forEach((row) => say(row));
 say();
+if (pageLines.length) {
+  say("### Query page sizes (references/actions-and-transactions.md)");
+  say();
+  say("Trace each caller to see whether it reads more pages. Compare the last record on page one and the first on page two, including their order and any jobs they trigger.");
+  say();
+  list(pageLines);
+  say();
+}
 say(`### Background jobs (references/background-jobs.md)`);
 say();
 list(enqueueLines);
