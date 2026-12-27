@@ -298,6 +298,7 @@ const tableName = (model: string) => {
   return RESERVED_TABLE_NAMES.has(name) ? `${name}s` : name;
 };
 
+const modelNames = new Set<string>();
 const schemaFiles = files.filter((file) => /^api\/models\/.+\/schema\.gadget\.(ts|js)$/.test(file));
 // folders of the models that came from the Shopify connection, and of the ones whose schema didn't load
 const shopifyModels = new Set<string>();
@@ -318,6 +319,7 @@ for (const file of schemaFiles) {
   // a namespaced model keeps its folders in the name, such as billing/invoice. Gadget leaves a folder in
   // parentheses, such as (billing), out of the namespace
   const model = folder.split("/").filter((part) => !/^\(.*\)$/.test(part)).join("/");
+  modelNames.add(model);
   let schema: any;
   try {
     schema = await loadExport(file, "schema");
@@ -363,8 +365,8 @@ for (const file of schemaFiles) {
     if (unique) {
       const ignoresCase = CASE_INSENSITIVE_UNIQUE.has(field.type) && unique.caseSensitive !== true;
       const scope = unique.scopeByField ? ` per \`${unique.scopeByField}\`` : "";
-      const index = ignoresCase ? ", ignoring case: add a unique index on `lower(...)`" : ": add a unique index";
-      careLines.push(`\`${model}.${name}\` is unique${scope}${index} (references/schema-mapping.md)`);
+      const comparison = ignoresCase ? ", ignoring case" : "";
+      careLines.push(`\`${model}.${name}\` is unique${scope}${comparison}. For swaps use a deferrable unique constraint (references/schema-mapping.md)`);
     }
   }
   const summary = [...counts].map(([type, count]) => `${count} ${type}`).join(", ");
@@ -733,6 +735,48 @@ if (permissionsFile) {
 say(`## Access control (references/shop-tenancy.md)`);
 say();
 list([rolesLine, ...filterFiles.map((file) => `Gelly filter: \`${file}\``)]);
+// A matching filename or an action filter doesn't give a merchant read access.
+const merchant = roles?.["shopify-app-users"];
+if (roles && (merchant || /shopify\s*:/.test(settings) || shopifyModels.size || tomlFiles.length)) {
+  say();
+  say("### Merchant reads as `shopify-app-users`");
+  say();
+  if (!merchant) {
+    say("Review merchant access. The permissions file has no `shopify-app-users` role.");
+  } else {
+    const reads: string[] = [];
+    const bound = new Set<string>();
+    for (const model of modelNames) {
+      const grant = merchant.models?.[model]?.read;
+      const label = `\`${model}\``;
+      if (grant === undefined && merchant.default?.read === true) {
+        reads.push(`${label} uses the role's default read. Review store isolation.`);
+      } else if (grant === undefined || grant === false) {
+        reads.push(`${label} has no read grant. Check whether merchants need this model.`);
+      } else if (grant === true) {
+        reads.push(`${label} allows unfiltered reads. Review store isolation.`);
+      } else if (!grant?.filter) {
+        reads.push(`${label} has a read filter with no source path. Verify it in Gadget.`);
+      } else {
+        const path = grant.filter;
+        bound.add(path);
+        reads.push(
+          files.includes(path)
+            ? `${label} reads through \`${path}\`. Verify the predicate.`
+            : `${label} references a missing read filter \`${path}\`.`
+        );
+      }
+    }
+    for (const file of filterFiles) {
+      if (file.startsWith("accessControl/filters/shopify/") && !bound.has(file)) {
+        reads.push(`\`${file}\` is unused by merchant reads. Check whether it belongs to an action or another role.`);
+      }
+    }
+    list(reads);
+  }
+  say();
+  say("Verify intended reads in the embedded app as a merchant and test denial from another store. Keep operator-only models private.");
+}
 say();
 
 // ---------------------------------------------------------------- frontend

@@ -66,14 +66,20 @@ create index shopify_order_shop_id_shopify_created_at_idx on shopify_order (shop
 
 The same `explain` then shows `Index Scan using shopify_order_shop_id_shopify_created_at_idx`. Build indexes after the import, which is faster than updating them on every inserted row. On a table that already serves traffic, use `create index concurrently` ([environments.md](environments.md)). The inventory script lists every `belongsTo` field under Relationships.
 
-**Uniqueness ignores case on Gadget.** A `unique` validation on a `string`, `email`, `url`, or `richText` field compares `A@x.com` and `a@x.com` as equal unless it sets `caseSensitive: true`, and can be scoped to another field with `scopeByField`. A plain unique index allows both:
+**Uniqueness ignores case on Gadget.** A `unique` validation on a `string`, `email`, `url`, or `richText` field compares `A@x.com` and `a@x.com` as equal unless it sets `caseSensitive: true`, and can be scoped to another field with `scopeByField`.
+
+Two widgets can exchange SKUs between exports. A unique index on `(shop_id, lower(sku))` rejects the first update while the other widget still holds that SKU. For a SKU that must be unique within a shop ignoring case, use this constraint in place of the immediate index. Leaving both in place still blocks the swap.
 
 ```sql
 -- in db/migrations/widget_unique_sku.sql
-create unique index widget_sku_per_shop on widget (shop_id, lower(sku));
+alter table widget
+  add column sku_fold text generated always as (lower(sku)) stored,
+  add constraint widget_sku_per_shop unique (shop_id, sku_fold) deferrable initially immediate;
 ```
 
-Gadget enforces uniqueness with an index of its own, so exported records never break this one. Like Gadget, the index allows any number of rows where the column is null. Prisma's `@@unique` can't express `lower()`, so keep this index in a SQL migration.
+Postgres now checks uniqueness at the end of the statement, so one upsert can apply the whole swap. If the load spans several statements, run `set constraints widget_sku_per_shop deferred` before the first and `set constraints widget_sku_per_shop immediate` after the last in the same transaction. A real duplicate must roll back the batch. Keep `gadget_source_id` unique and **non-deferrable** so `on conflict (gadget_source_id)` can use it.
+
+Keep the generated column and constraint in a SQL migration alongside Prisma. Null SKUs can repeat. For case-sensitive keys, use the original column in the constraint. For a global key, omit `shop_id`. Rehearse a two-way swap, a three-way rotation and a duplicate in the same shop.
 
 **Required rejects empty strings on Gadget.** Use `not null` plus `check (name <> '')` for text. Every validation runs when an action saves a record. The Internal API runs only required and unique, and its required check accepts an empty string. So rows written through it can hold an empty string or break any other validation, and rows saved before you added a validation can be null too. Count them before you add the constraint:
 

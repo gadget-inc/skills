@@ -38,6 +38,48 @@ const section = (output: string, title: string) => output.split(/^(?=##+ )/m).fi
 
 const action = (body: string, options = "") => `export const run: ActionRun = async ({ api, config, connections }) => {\n${body}\n};\n${options}`;
 
+describe("merchant reads in the migration inventory", () => {
+  const path = "accessControl/filters/shopify/ticket.gelly";
+  const model = "billing/ticket";
+  const report = (read?: unknown, defaultRead = false) => {
+    const role = {
+      storageKey: "Role-Shopify-App",
+      default: { read: defaultRead },
+      models: { [model]: { read, actions: { update: { filter: path } } } },
+    };
+    const roles = { "shopify-app-users": role, operator: { models: { [model]: { read: { filter: path } } } } };
+    const { stdout, status } = inventory({
+      "api/models/(group)/billing/ticket/schema.gadget.ts": "export const schema = { fields: {} };",
+      "accessControl/permissions.gadget.ts": `export const permissions = ${JSON.stringify({ roles })};`,
+      [path]: "filter ($session: Session) on Ticket [ where shopId == $session.shopId ]",
+    });
+    assert.equal(status, 0);
+    return section(stdout, "Merchant reads");
+  };
+
+  it("requires the merchant read grant even with a matching action and another role's read filter", () => {
+    const missing = report();
+    assert.match(missing, /`billing\/ticket` has no read grant/);
+    assert.match(missing, /ticket\.gelly` is unused by merchant reads/);
+    const scoped = report({ filter: path });
+    assert.match(scoped, /`billing\/ticket` reads through `accessControl\/filters\/shopify\/ticket.gelly`/);
+    assert.doesNotMatch(scoped, /no read grant|unused by merchant reads/);
+  });
+
+  it("distinguishes defaults, denials, unrestricted reads and unresolved filters", () => {
+    assert.match(report(undefined, true), /default read/);
+    assert.match(report(false, true), /no read grant/);
+    assert.match(report(true), /unfiltered reads/);
+    assert.match(report({ filter: null }), /no source path/);
+    assert.match(report({ filter: "missing.gelly" }), /missing read filter `missing.gelly`/);
+  });
+
+  it("flags a missing Shopify role only for Shopify apps", () => {
+    assert.match(inventory({}).stdout, /no `shopify-app-users` role/);
+    assert.doesNotMatch(inventory({ "settings.gadget.ts": "export const settings = {};" }).stdout, /Merchant reads/);
+  });
+});
+
 describe("inventory.ts reads the Shopify fields of a model", () => {
   it("counts fields listed as an object, leaving out the ones set to false", () => {
     const { stdout } = inventory({

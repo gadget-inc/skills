@@ -83,11 +83,13 @@ select id::bigint, id::bigint, shop::bigint, name, sku, "createdAt", "updatedAt"
 from :"export_schema".widget
 on conflict (gadget_source_id) do update
   set shop_id = excluded.shop_id, name = excluded.name, sku = excluded.sku, updated_at = excluded.updated_at
-  -- keeps a row the new app changed after the export
+  -- Skip stale copies. The reconciliation script checks for edits on both sides.
   where widget.shop_id = excluded.shop_id and widget.updated_at < excluded.updated_at;
 ```
 
-The `where` clause keeps the final load from putting Gadget's older copy over a row the new app changed, but only if the new app moved `updated_at` when it changed the row. If the new app updates record 42 at 11:10 with plain SQL that leaves `updated_at` at 09:00, the 11:20 final load writes Gadget's 10:05 copy over the change. Gadget set `updatedAt` to `statement_timestamp()` on every update and upsert, and the new app has to do the same. Prisma's `@updatedAt` covers only the writes Prisma makes. For every other writer, set `updated_at` in the update or add a trigger. Either way, give `created_at` and `updated_at` a default of `now()`, because Gadget set both and the schema files list neither.
+Run the loader by itself only for the first import into an empty target. For every catch-up, [reconcile before writing](#reconcile-custom-records-before-committing). The `where` clause skips stale copies but cannot detect edits on both sides. When records can trade unique keys, use the [deferrable constraint](schema-mapping.md#decisions-the-table-hides) and load the whole swap together.
+
+Gadget set `updatedAt` to `statement_timestamp()` on every update and upsert, and the new app has to do the same. Prisma's `@updatedAt` covers only the writes Prisma makes. For every other writer, set `updated_at` in the update or add a trigger. Either way, give `created_at` and `updated_at` a default of `now()`, because Gadget set both and the schema files list neither.
 
 A trigger that always writes the current time can hide a Gadget edit made between the first export and the first load. Preserve the timestamp supplied by the import. Linking an ID during rollback must also leave the timestamp alone, or the next import can skip a newer edit from Gadget.
 
@@ -95,9 +97,10 @@ A trigger that always writes the current time can hide a Gadget edit made betwee
 -- in db/migrations/widget_updated_at.sql
 create function set_updated_at() returns trigger language plpgsql as $$
 begin
-  -- Ignore changes to the mapping alone. The load sets updated_at itself.
+  -- Ignore the mapping and generated columns. The load supplies updated_at.
   if new.updated_at is not distinct from old.updated_at
-     and (to_jsonb(new) - 'gadget_source_id') is distinct from (to_jsonb(old) - 'gadget_source_id') then
+     and (to_jsonb(new) - 'gadget_source_id' - 'sku_fold')
+         is distinct from (to_jsonb(old) - 'gadget_source_id' - 'sku_fold') then
     new.updated_at := statement_timestamp();
   end if;
   return new;
@@ -117,13 +120,14 @@ A line can move to another sheet without changing the line count or the total. A
 1. Keep the **imported baseline**. For a first load into an empty table, keep the first export. If you skipped records or loaded several batches, save the version actually imported for each ID, including its store, parent IDs, fields and timestamps. Keep these values separate from later destination edits.
 2. Stop Gadget writes, drain jobs and wait for the replica to catch up. Take a complete final export for the same environment, model and stores. **Read Gadget again independently** into a separate schema, for example with the [Internal API](#export-with-the-internal-api) without a time filter. Confirm both reads completed and covered the intended stores, including any with zero survivors. Keep the three schemas read-only. A copy of the final file or the ZIP's row totals cannot serve as the independent read.
 3. Build a **source manifest** from that second read. Include each record's source ID, store, every parent source ID and a checksum of its normalized fields. Match the export and destination against it in both directions. Preserve nulls, zeroes, decimal precision and timestamp precision. Normalize values that the two export paths represent differently before comparing them.
-4. Review the IDs missing from the final export. Delete only imported rows that still match their baseline. If the destination changed a row Gadget deleted, stop and resolve the conflict. Keep a record of authorized local edits and deletions and apply those exceptions to the expected destination only after checking the source. Never regenerate the baseline from the edited destination.
+4. Compare each surviving ID with its imported baseline and the verified source **before** writing. A destination rename at 10:05 can disappear when Gadget updates only the SKU at 10:10. A timestamp check accepts the later row, and a comparison after the load misses the loss. Allow an unchanged destination, a new ID absent on both the first import and the destination, or an exact retry. Stop on any other change, including a missing imported row. Resolve the conflict and record the agreed values before retrying.
+5. Review the IDs missing from the final export. Delete only imported rows that still match their baseline. If the destination changed a row Gadget deleted, stop and resolve the conflict. Keep a record of authorized local edits and deletions and apply those exceptions to the expected destination only after checking the source. Never regenerate the baseline from the edited destination.
 
-This example checks a complete final export and loads it in one transaction. It stops on any unresolved difference, including a newer destination edit. The widget's only parent is its Shopify store, whose ID stays the same. For a remapped parent such as a count sheet, include `sheet` in the source checksum and look up its original ID in the destination with a left join on **both** store and destination sheet ID. Include that source ID in the destination checksum. Reject missing mappings. Add every field you migrate to both projections.
+This example checks a complete final export and loads it in one transaction. It stops on any unresolved difference, even if Gadget wrote last. The widget's only parent is its Shopify store, whose ID stays the same. For a remapped parent such as a count sheet, include `sheet` in the source checksum and look up its original ID in the destination with a left join on **both** store and destination sheet ID. Include that source ID in the destination checksum. Reject missing mappings. Add every field you migrate to both projections.
 
 ```sql
 -- in scripts/reconcile-widgets.sql
--- Run with psql -1 -v ON_ERROR_STOP=1. Keep load-widgets.sql beside this file.
+-- Run with the psql command below, including shop_counts. Keep load-widgets.sql beside this file.
 set transaction isolation level repeatable read;
 set local time zone 'UTC';
 lock table widget in share row exclusive mode;
@@ -147,6 +151,10 @@ from (
 ) as exports;
 alter table widget_manifest add primary key (batch, source_id), alter column shop_id set not null;
 
+-- Confirm the intended stores and independently counted survivors, including zero.
+create temp table widget_scope (shop_id bigint primary key, expected bigint not null check (expected >= 0)) on commit drop;
+insert into widget_scope select key::bigint, value::bigint from jsonb_each_text(:'shop_counts'::jsonb);
+
 create temp view widget_target as
 select gadget_source_id as source_id, shop_id,
        sha256(convert_to(jsonb_build_array(name, sku,
@@ -156,12 +164,32 @@ from widget where gadget_source_id is not null;
 do $$
 declare conflict_id bigint;
 begin
+  if not exists (select from widget_scope) or exists (
+    select from widget_manifest where shop_id not in (select shop_id from widget_scope)
+  ) then raise exception 'Check the store scope of all three exports'; end if;
+  if exists (
+    select from widget_scope c left join widget_manifest s on s.shop_id = c.shop_id and s.batch = 'source'
+    group by c.shop_id, c.expected having count(s.source_id) <> c.expected
+  ) then raise exception 'Source read differs from confirmed store counts'; end if;
+
   select source_id into conflict_id
   from (select * from widget_manifest where batch = 'source') s
   full join (select * from widget_manifest where batch = 'final') f using (source_id)
   where (s.source_id, s.shop_id, s.checksum) is distinct from (f.source_id, f.shop_id, f.checksum)
   limit 1;
   if found then raise exception 'Final export differs from Gadget for widget %', conflict_id; end if;
+
+  -- A survivor may still match the import or already match Gadget on a retry.
+  -- Include the ID so a missing destination row differs from a known baseline.
+  select s.source_id into conflict_id
+  from widget_manifest s
+  left join widget_manifest b on b.batch = 'first' and b.source_id = s.source_id
+  left join widget_target t on t.source_id = s.source_id
+  where s.batch = 'source'
+    and (t.source_id, t.shop_id, t.checksum) is distinct from (b.source_id, b.shop_id, b.checksum)
+    and (t.source_id, t.shop_id, t.checksum) is distinct from (s.source_id, s.shop_id, s.checksum)
+  limit 1;
+  if found then raise exception 'Destination changed before update for widget %', conflict_id; end if;
 end $$;
 
 -- Only rows that still match their imported version are safe to delete.
@@ -191,7 +219,9 @@ declare conflict_id bigint;
 begin
   select source_id into conflict_id
   from (select * from widget_manifest where batch = 'source') s
-  full join (select * from widget_target where source_id in (select source_id from widget_manifest)) t
+  full join (select * from widget_target
+             where shop_id in (select shop_id from widget_scope)
+                or source_id in (select source_id from widget_manifest)) t
     using (source_id)
   where (s.source_id, s.shop_id, s.checksum) is distinct from (t.source_id, t.shop_id, t.checksum)
   limit 1;
@@ -200,15 +230,18 @@ end $$;
 drop view pg_temp.widget_target;
 ```
 
-Save `load-widgets.sql` and `reconcile-widgets.sql` together. Pause destination writers for this step. Run the reconciliation instead of running the final upsert separately. A disagreement aborts the transaction and reports a source ID.
+Save `load-widgets.sql` and `reconcile-widgets.sql` together. Pause destination writers and run the reconciliation script for the final load. A disagreement rolls back the transaction.
+
+Use `shop_counts` to supply the intended store IDs and their independently confirmed final row counts. Replace the example with your own counts. Include a zero only after confirming the store really has no surviving rows. Never infer an empty store from a missing page. For large batches, load the same counts from a file into `widget_scope`.
 
 ```sh
 psql "$DATABASE_URL" -X -1 -v ON_ERROR_STOP=1 \
   -v first_schema=gadget_export_first -v export_schema=gadget_export_final \
-  -v manifest_schema=gadget_source_check -f scripts/reconcile-widgets.sql
+  -v manifest_schema=gadget_source_check -v shop_counts='{"42":250,"73":0}' \
+  -f scripts/reconcile-widgets.sql
 ```
 
-The example requires a full export. A changes-only export cannot prove a deletion. For a partial catch-up, check each changed row against the independent read, apply the changes and compare the complete result against the manifest before committing. Use the complete manifest to identify deletions. If you cannot confirm its scope or completeness, leave those rows in place. For related tables, run all checks in one transaction, delete children first and load parents first. Reconcile Shopify-owned records from Shopify.
+The example requires a full export. A changes-only export cannot prove a deletion. For a partial catch-up, check each changed row against the independent read and run the same baseline comparison before the upsert. Apply the changes and compare the complete result against the manifest before committing. Use the complete manifest to identify deletions. If you cannot confirm its scope or completeness, leave those rows in place. For related tables, run all checks in one transaction, delete children first and load parents first. Reconcile Shopify-owned records from Shopify.
 
 ## Export with the Internal API
 
@@ -219,7 +252,7 @@ The script writes one model to newline-delimited JSON, 250 records per request, 
 ```typescript
 // in scripts/export-model.ts
 import { Client } from "@gadget-client/my-app";
-import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 
 // usage: node scripts/export-model.ts widget
 //        node scripts/export-model.ts billing/invoice 2026-11-01T00:00:00Z
@@ -251,9 +284,27 @@ async function fetchPage(after: string | undefined) {
   }
 }
 
-let cursor = existsSync(checkpoint) ? readFileSync(checkpoint, "utf8").trim() || undefined : undefined;
+// A crash can leave a repeated page after the last checkpoint. Deduplicate by ID when staging.
+let cursor: string | undefined;
+if (existsSync(checkpoint)) {
+  const saved = JSON.parse(readFileSync(checkpoint, "utf8"));
+  if (
+    typeof saved?.cursor !== "string" ||
+    !saved.cursor ||
+    !Number.isSafeInteger(saved.bytes) ||
+    saved.bytes <= 0 ||
+    saved.filter !== JSON.stringify(filter) ||
+    !existsSync(output) ||
+    statSync(output).size < saved.bytes
+  ) {
+    throw new Error("Checkpoint does not match the query or partial output. Restart in a clean directory.");
+  }
+  cursor = saved.cursor;
+} else if (existsSync(output)) {
+  throw new Error("Existing output without a checkpoint. Start in a clean directory.");
+}
 let exported = 0;
-appendFileSync(output, ""); // create an empty file for zero rows and preserve a partial export on resume
+appendFileSync(output, ""); // also create an empty file for zero rows
 
 for (;;) {
   const page = await fetchPage(cursor);
@@ -261,17 +312,17 @@ for (;;) {
   exported += page.length;
   if (!page.hasNextPage) break;
   cursor = page.endCursor;
-  writeFileSync(checkpoint, cursor!); // written after the page, so a restart never skips records
+  if (!cursor) throw new Error("Missing cursor for the next page");
+  writeFileSync(checkpoint, JSON.stringify({ cursor, bytes: statSync(output).size, filter: JSON.stringify(filter) }));
 }
 
-// a finished run deletes its checkpoint, so the next run, such as a second catch-up, starts from the first page
 rmSync(checkpoint, { force: true });
-console.log(`exported ${exported} records from ${model}`);
+console.log(`exported ${exported} records this run from ${model}`);
 ```
 
-For a catch-up, pass the time you noted before the first Data export started. The file holds only records changed since, so it can't tell you what Gadget deleted. Each run appends to its file. Use a clean output path for each new export or catch-up. Keep the file and its cursor together only when resuming the same run.
+For a catch-up, pass the time you noted before the first Data export started. The file holds only records changed since, so it can't tell you what Gadget deleted. Use a clean directory for each new export or catch-up. To resume, keep the partial file and its checkpoint together. If either is missing or damaged, or the checkpoint came from an older script, restart in a clean directory.
 
-A run that dies between writing a page and saving the cursor writes that page again on restart. Stage the file into a table shaped like Data export's, keeping the newest copy of each id, and pass `export_schema=gadget_api_export` to the load script above. CSV mode with quote and delimiter characters that never appear in the file keeps the backslashes inside JSON strings:
+If an interrupted run has a checkpoint, resuming can repeat the last page. Stage the file into a table shaped like Data export's, keeping the newest copy of each id, and pass `export_schema=gadget_api_export` to the load script above. CSV mode with quote and delimiter characters that never appear in the file keeps the backslashes inside JSON strings:
 
 ```sql
 -- in scripts/stage-widgets.sql

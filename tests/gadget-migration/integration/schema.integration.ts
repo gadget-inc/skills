@@ -314,7 +314,7 @@ insert into "widget" values (220, 1, 'from the dump', 'SKU-220', '2026-01-01T00:
       await admin.query("drop trigger widget_set_updated_at on widget; drop function set_updated_at()");
     });
     await admin.query("insert into shopify_shop (id, myshopify_domain) values (42, 'example-42.myshopify.com')");
-    await admin.query(`${widget} values (9001, 42, 'local', null, '2026-10-01'), (9002, 42, 'other', null, '2026-10-01')`);
+    await admin.query(`${widget} values (9001, 42, 'local', 'keep-time', '2026-10-01'), (9002, 42, 'other', null, '2026-10-01')`);
     assert.equal((await admin.query(link, [42, 9001, null])).rowCount, 0);
     assert.equal((await admin.query(link, [7, 9001, 104])).rowCount, 0);
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -371,11 +371,11 @@ insert into "widget" values (220, 1, 'from the dump', 'SKU-220', '2026-01-01T00:
 
   describe("reconcile-widgets.sql", () => {
     const dir = mkdtempSync(join(scratch, "reconcile-"));
-    const reconcile = (manifest = "source_check", loader = mapped) => {
+    const reconcile = (manifest = "source_check", loader = mapped, counts: Record<string, number> = { 1: 1, 13: 1 }) => {
       writeFileSync(join(dir, "load-widgets.sql"), loader);
       writeFileSync(join(dir, "reconcile-widgets.sql"), sql("data-export.md", "scripts/reconcile-widgets.sql"));
       psql(["-1", "-v", "first_schema=first_batch", "-v", "export_schema=final_batch", "-v", `manifest_schema=${manifest}`,
-        "-c", "set local search_path to target", "-f", "reconcile-widgets.sql"], dir);
+        "-v", `shop_counts=${JSON.stringify(counts)}`, "-c", "set local search_path to target", "-f", "reconcile-widgets.sql"], dir);
     };
     const destination = async () => (await admin.query("select * from target.widget order by id")).rows;
 
@@ -393,6 +393,7 @@ insert into "widget" values (220, 1, 'from the dump', 'SKU-220', '2026-01-01T00:
           shop_id bigint, name text, sku text, created_at timestamptz, updated_at timestamptz
         );
       `);
+      await admin.query(sql("schema-mapping.md", "db/migrations/widget_unique_sku.sql").replace("alter table widget", "alter table target.widget"));
     });
 
     beforeEach(async () => {
@@ -420,6 +421,89 @@ insert into "widget" values (220, 1, 'from the dump', 'SKU-220', '2026-01-01T00:
       assert.deepEqual(rows.map(r => [r.gadget_source_id, r.name]), [[null, "local"], ["40", "other store"], ["1", "edited"], ["4", "new"]]);
       reconcile();
       assert.deepEqual(await destination(), rows);
+    });
+
+    it("preserves local edits even when Gadget changed only the SKU later", async () => {
+      await admin.query(`
+        update target.widget set name = 'local rename' where gadget_source_id = 1;
+        update final_batch.widget set name = 'original', sku = 'B' where id = 1;
+        update source_check.widget set name = 'original', sku = 'B' where id = 1;
+      `);
+      for (const change of [
+        "set updated_at = '2026-01-01 12:00Z'",
+        "set updated_at = '2026-01-01'",
+        "set name = 'original', sku = 'local SKU'",
+      ]) {
+        await admin.query(`update target.widget ${change} where gadget_source_id = 1`);
+        const before = await destination();
+        assert.throws(() => reconcile(), /Destination changed before update for widget 1/);
+        assert.deepEqual(await destination(), before);
+      }
+    });
+
+    it("does not silently restore a locally deleted import", async () => {
+      await admin.query("delete from target.widget where gadget_source_id = 1");
+      const before = await destination();
+      assert.throws(() => reconcile(), /Destination changed before update for widget 1/);
+      assert.deepEqual(await destination(), before);
+    });
+
+    it("protects edits to new imports on the next retry even without a first-batch row", async () => {
+      reconcile();
+      await admin.query("update target.widget set name = 'local edit', updated_at = '2026-01-01' where gadget_source_id = 4");
+      const before = await destination();
+      assert.throws(() => reconcile(), /Destination changed before update for widget 4/);
+      assert.deepEqual(await destination(), before);
+    });
+
+    for (const { codes, duplicate } of [
+      { codes: ["b", "a"], duplicate: false },
+      { codes: ["b", "c", "a"], duplicate: false },
+      { codes: ["new", "NEW"], duplicate: true },
+    ]) {
+      it(`${duplicate ? "rolls back duplicate SKUs" : "rotates SKUs"} (${codes.join(", ")})`, async () => {
+        await admin.query(`
+          insert into first_batch.widget
+          select i+10, 13, 'part', chr(64+i), '2026-01-01', '2026-01-01' from generate_series(1, $1::int) i
+        `, [codes.length]);
+        await admin.query(`
+          insert into target.widget (gadget_source_id, shop_id, name, sku, created_at, updated_at)
+            select id, shop, name, sku, "createdAt", "updatedAt" from first_batch.widget where id > 10
+        `);
+        for (const schema of ["final_batch", "source_check"]) {
+          await admin.query(`insert into ${schema}.widget
+            select i+10, 13, 'part', code, '2026-01-01', '2026-01-02' from unnest($1::text[]) with ordinality as t(code, i)`, [codes]);
+        }
+        const rotate = () => reconcile("source_check", mapped, { 1: 1, 13: 1 + codes.length });
+        const before = await destination();
+        if (duplicate) {
+          assert.throws(() => rotate(), /widget_sku_per_shop/);
+          assert.deepEqual(await destination(), before);
+        } else {
+          rotate();
+          const rows = await destination();
+          assert.deepEqual(rows.filter(r => r.name === "part").map(r => r.sku), codes);
+          rotate();
+          assert.deepEqual(await destination(), rows);
+        }
+      });
+    }
+
+    it("rolls back unexpected imports in scope but allows unrelated stores and local records", async () => {
+      await admin.query("insert into target.widget (shop_id, gadget_source_id) values (13, 9000)");
+      const before = await destination();
+      assert.throws(() => reconcile(), /Destination differs from Gadget for widget 9000/);
+      assert.deepEqual(await destination(), before);
+    });
+
+    it("requires independent confirmation before removing the last records in a store", async () => {
+      await admin.query("delete from final_batch.widget where shop = 1; delete from source_check.widget where shop = 1");
+      const before = await destination();
+      assert.throws(() => reconcile("source_check", mapped, { 13: 1 }), /store scope/);
+      assert.throws(() => reconcile(), /confirmed store counts/);
+      assert.deepEqual(await destination(), before);
+      reconcile("source_check", mapped, { 1: 0, 13: 1 });
+      assert.deepEqual((await destination()).map(r => r.gadget_source_id), [null, "40", "1"]);
     });
 
     it("stops the whole batch on a changed deletion candidate, even if the timestamp did not advance", async () => {

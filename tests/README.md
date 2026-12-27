@@ -16,15 +16,15 @@ node --test "tests/**/*.test.ts"
 - `gadget-migration/shopify-tokens.test.ts`: the token refresh and exchange code in `references/shopify-tokens.md`, against a local stand-in for Shopify's token endpoint.
 - `gadget-migration/shopify-token-move.test.ts`: the token move script in `references/shopify-tokens.md`, against stand-ins for the Gadget client, Prisma, and Shopify's token endpoint in `fixtures/fake-token-move`. It checks the JSON report for every store and exits 0 (sessions saved or existing), 2 (merchant needed) and 1 (other errors). It also covers retries and an interruption between saving a session and clearing Gadget's refresh token.
 - `gadget-migration/inventory.test.ts`: `scripts/inventory.ts` on the sample app in `gadget-migration/fixtures/sample-app`.
-- `gadget-migration/inventory-edge-cases.test.ts`: the same script on small apps written with other syntax and layouts, and its options and exit codes.
-- `gadget-migration/data-export.test.ts`: the Internal API export script in `references/data-export.md`, against the fake client in `fixtures/fake-gadget-client`, including failed requests and restarts.
+- `gadget-migration/inventory-edge-cases.test.ts`: the same script on small apps with different layouts, Shopify merchant read grants, role defaults and unresolved filters. Also checks options and exit codes.
+- `gadget-migration/data-export.test.ts`: the Internal API export script in `references/data-export.md`, against the fake client in `fixtures/fake-gadget-client`, including failed requests, restarts, incomplete output and changed filters.
 - `gadget-migration/coverage-*.test.ts`: the BigCommerce verifier in `assets/bigcommerce-signed-payload.ts`, the API key code in `references/external-api-clients.md`, and the Hookdeck signature check in `references/shopify-webhooks.md`.
 
 ## Integration tests
 
 Each folder has its own `package.json`. Run `npm install` once in each.
 
-Postgres and Redis, from `gadget-migration/integration`. `DATABASE_URL` must be a superuser, because the tests create scratch databases and the `app_user` and `storefront_user` roles. Without `REDIS_URL` the BullMQ tests skip, and without `PGBOUNCER_BIN` the connection pooler tests skip. `schema.integration.ts` skips its vector test when pgvector isn't installed. Its `data-export.md` tests run `psql`, so it has to be on `PATH`.
+Postgres and Redis, from `gadget-migration/integration`. `DATABASE_URL` must be a superuser, because the tests create scratch databases and the `app_user` and `storefront_user` roles. Without `REDIS_URL` the BullMQ tests skip, and without `PGBOUNCER_BIN` the connection pooler tests skip. `schema.integration.ts` skips its vector test when pgvector isn't installed. Its `data-export.md` tests run `psql`, so it has to be on `PATH`. They exercise overlapping edits, missing stores, SKU swaps, genuine duplicates and retries against the reference SQL.
 
 ```bash
 cd tests/gadget-migration/integration

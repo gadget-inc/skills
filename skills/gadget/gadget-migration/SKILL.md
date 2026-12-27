@@ -18,7 +18,7 @@ ggt pull --app my-app --env production
 node path/to/skills/gadget-migration/scripts/inventory.ts . > MIGRATION_INVENTORY.md
 ```
 
-`scripts/inventory.ts` needs Node 22.18+ or 23.6+ and no dependencies. It lists every model with its field types, a suggested table name, which fields to export and which Shopify can backfill, the fields that need extra steps, relationships, computed views, actions with their triggers, `api.enqueue` calls and their options, scheduled actions, HTTP routes, roles and Gelly filters, frontend hooks, every extension with its type, environment variables, and the webhook topics and URLs in `shopify.app.toml`. Each section names the reference below that covers it. It scans code as text, so confirm what it reports against the code. When it can't read something, it lists that under **Completeness** and exits with 1, so cover those parts by hand.
+`scripts/inventory.ts` needs Node 22.18+ or 23.6+ and no dependencies. It lists every model with its field types, a suggested table name, which fields to export and which Shopify can backfill, the fields that need extra steps, relationships, computed views, actions with their triggers, `api.enqueue` calls and their options, scheduled actions, HTTP routes, roles, merchant read grants and their Gelly filters, frontend hooks, every extension with its type, environment variables, and the webhook topics and URLs in `shopify.app.toml`. Each section names the reference below that covers it. It scans code as text, so confirm what it reports against the code. When it can't read something, it lists that under **Completeness** and exits with 1, so cover those parts by hand.
 
 Follow the actions into their helpers. For each query under **Query page sizes**, check whether the caller reads more pages and which records it uses. Compare both apps with one more record than fits on a page. Record any ordering assumption and check [which changes trigger jobs](references/actions-and-transactions.md#test-the-action-through-its-helpers).
 
@@ -28,7 +28,7 @@ Follow the actions into their helpers. For each query under **Query page sizes**
 2. **Map the schema and export data** with **Settings** > **Data export**. If it is unavailable, use the Internal API fallback for records. [references/schema-mapping.md](references/schema-mapping.md), [references/data-export.md](references/data-export.md)
 3. **Port actions.** [references/actions-and-transactions.md](references/actions-and-transactions.md)
 4. **Port background and scheduled actions.** [references/background-jobs.md](references/background-jobs.md)
-5. **Rebuild shop tenancy and permissions.** [references/shop-tenancy.md](references/shop-tenancy.md)
+5. **Rebuild shop tenancy and permissions.** Review merchant read grants and filter paths. Test intended reads in an embedded session and denial from another store. An export can bypass both checks. [references/shop-tenancy.md](references/shop-tenancy.md)
 6. **Rebuild the Shopify connection.** [references/shopify-signatures.md](references/shopify-signatures.md), [references/shopify-webhooks.md](references/shopify-webhooks.md), [references/shopify-sync.md](references/shopify-sync.md), [references/shopify-tokens.md](references/shopify-tokens.md)
 7. **Replace the frontend client.** [references/frontend.md](references/frontend.md)
 8. **Move users and sign-in.** [references/users-and-auth.md](references/users-and-auth.md)
@@ -64,7 +64,7 @@ Use these when the inventory lists the feature:
 
 ## Rules that hold in every step
 
-- **Keep every source ID.** Preserve Gadget IDs as strings or big integers. When destination IDs differ, translate relationships through the saved mapping. Shopify resources keep their Shopify IDs. Before deleting imports, [verify the final export independently](references/data-export.md#reconcile-custom-records-before-committing), including parent IDs and content checksums. Stop if a deletion would discard a destination edit.
+- **Keep every source ID.** Preserve Gadget IDs as strings or big integers. When destination IDs differ, translate relationships through the saved mapping. Shopify resources keep their Shopify IDs. Before updates or deletes, [verify the final export independently](references/data-export.md#reconcile-custom-records-before-committing), including parent IDs and content checksums. Compare the current destination with its imported baseline and verified source before writing. Stop on a conflicting edit even if Gadget wrote last. Rehearse swaps of unique keys.
 - **Database writes go in one transaction, and outside calls happen after it commits.** That was the split between `run` and `onSuccess`.
 - **Every write from Shopify checks `updated_at`.** Shopify doesn't deliver webhooks in order, so a write without the check can replace new data with old.
 - **Scope store-owned data to one store.** Take the store from a verified session token or webhook, never from the request body. Confirm genuinely shared data against the model and access rules before allowing cross-store reads.

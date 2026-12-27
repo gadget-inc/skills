@@ -77,9 +77,9 @@ describe("inventory.ts on the sample app", () => {
   });
 
   it("reads the field options that change the column or index", () => {
-    assert.match(output, /`widget\.sku` is unique per `shop`, ignoring case: add a unique index on `lower\(\.\.\.\)`/);
+    assert.match(output, /`widget\.sku` is unique per `shop`, ignoring case\. For swaps use a deferrable unique constraint/);
     assert.match(output, /`user\.email` is unique, ignoring case/);
-    assert.match(output, /`billing\/invoice\.number` is unique: add a unique index \(/); // caseSensitive: true
+    assert.match(output, /`billing\/invoice\.number` is unique\. For swaps use a deferrable unique constraint/); // caseSensitive: true
     assert.match(output, /`billing\/invoice\.dueOn` \(dateTime without a time\): use `date`/);
     assert.match(output, /`billing\/invoice\.status` \(enum\) accepts values outside its options/);
     assert.match(output, /`widget\.manual` \(file\): [^\n]*private URLs expire after 3 hours/);

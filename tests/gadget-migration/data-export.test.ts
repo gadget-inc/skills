@@ -43,7 +43,7 @@ describe("the Internal API export script in data-export.md", () => {
     const dir = project();
     const result = run(dir, ["widget"], { FAKE_TOTAL: "600" });
     assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /exported 600 records from widget/);
+    assert.match(result.stdout, /exported 600 records this run from widget/);
     assert.deepEqual(ids(join(dir, "widget.ndjson")), range(1, 600));
     const calls = lines(join(dir, "calls.log")).map((line) => JSON.parse(line));
     assert.deepEqual(calls, [{ model: "widget", first: 250 }, { model: "widget", first: 250, after: "250" }, { model: "widget", first: 250, after: "500" }]);
@@ -74,7 +74,7 @@ describe("the Internal API export script in data-export.md", () => {
     const failed = run(dir, ["widget"], { FAKE_TOTAL: "600", FAKE_FAIL_CALLS: "2,3,4,5,6,7,8,9" });
     assert.notEqual(failed.status, 0);
     assert.deepEqual(ids(join(dir, "widget.ndjson")), range(1, 250));
-    assert.equal(readFileSync(join(dir, "widget.cursor"), "utf8"), "250");
+    assert.equal(JSON.parse(readFileSync(join(dir, "widget.cursor"), "utf8")).cursor, "250");
     // no wait is longer than a minute
     assert.equal(Math.max(...lines(join(dir, "waits.log")).map(Number)), 60_000);
 
@@ -84,12 +84,39 @@ describe("the Internal API export script in data-export.md", () => {
     assert.equal(existsSync(join(dir, "widget.cursor")), false);
   });
 
+  it("cannot silently skip the first page after losing or truncating the output or changing the filter", () => {
+    const dir = project();
+    const args = ["widget", "2026-11-01T00:00:00Z"];
+    assert.notEqual(run(dir, args, { FAKE_TOTAL: "600", FAKE_FAIL_CALLS: "2,3,4,5,6,7,8,9" }).status, 0);
+    const file = join(dir, "widget.changes.ndjson");
+    const rejectResume = (query: string[]) => {
+      const result = run(dir, query, { FAKE_TOTAL: "600" });
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /Checkpoint does not match/);
+    };
+    rejectResume(["widget", "2026-11-02T00:00:00Z"]);
+    writeFileSync(file, lines(file)[0] + "\n");
+    rejectResume(args);
+    rmSync(file);
+    rejectResume(args);
+    assert.equal(existsSync(file), false);
+  });
+
+  it("refuses to append a new snapshot to a completed one", () => {
+    const dir = project();
+    assert.equal(run(dir, ["widget"], { FAKE_TOTAL: "5" }).status, 0);
+    const result = run(dir, ["widget"], { FAKE_TOTAL: "3" });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Existing output without a checkpoint/);
+    assert.deepEqual(ids(join(dir, "widget.ndjson")), range(1, 5));
+  });
+
   it("repeats one page, and skips none, when a run dies before saving its cursor", () => {
     const dir = project();
     const died = run(dir, ["widget"], { FAKE_TOTAL: "600", FAKE_DIE_AFTER_PAGE: "2" });
     assert.equal(died.status, 1);
     assert.deepEqual(ids(join(dir, "widget.ndjson")), range(1, 500));
-    assert.equal(readFileSync(join(dir, "widget.cursor"), "utf8"), "250");
+    assert.equal(JSON.parse(readFileSync(join(dir, "widget.cursor"), "utf8")).cursor, "250");
 
     const resumed = run(dir, ["widget"], { FAKE_TOTAL: "600", FAKE_DIE_AFTER_PAGE: "2" });
     assert.equal(resumed.status, 0, resumed.stderr);
@@ -122,7 +149,7 @@ describe("the Internal API export script in data-export.md", () => {
     assert.equal(first.status, 0, first.stderr);
     assert.equal(existsSync(join(dir, "widget.changes.cursor")), false);
 
-    // the reference says to move the first catch-up's file aside, because each run appends
+    // Each new catch-up needs a clean output path.
     renameSync(join(dir, "widget.changes.ndjson"), join(dir, "widget.changes.first.ndjson"));
     rmSync(join(dir, "calls.log"));
     const second = run(dir, ["widget", since], { FAKE_TOTAL: "600" });

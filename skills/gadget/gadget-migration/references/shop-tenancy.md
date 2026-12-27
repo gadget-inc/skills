@@ -4,10 +4,14 @@
 
 Shop tenancy means each store only reads and writes its own records. On Gadget it happened without code in your queries:
 
-- **Reads:** the `shopify-app-users` role has a Gelly filter on every Shopify model, `where shopId == $session.shopId`. Custom models get the same filter when you add it.
+- **Reads:** a filtered read grant on `shopify-app-users` can limit rows to `where shopId == $session.shopId`. Check the actual grants on Shopify and custom models.
 - **Writes:** `preventCrossShopDataAccess(params, record)` in each action sets `shopId` on new records from the session, and rejects a write that names another store. Gadget's default action code calls it when the model has a `shopifyShop` relationship. It does nothing when the caller has no store, such as an API key with access control turned off or a scheduled action.
 
 Both applied to calls from outside: the frontend, and loaders using the session's client. Code inside actions and routes was different. The `api` object there had admin access by default, so `api.auditLog.findMany()` in an action returned every store's records unless the code added its own `shopId` filter or used `api.actAsSession`. When you port that code, keep the filters it wrote by hand, and give the queries that read across stores on purpose their own path ([Code that works across stores](#code-that-works-across-stores)), because row-level security hides other stores' rows from them.
+
+For each model the embedded app reads, follow `roles["shopify-app-users"].models.<model>.read` in `accessControl/permissions.gadget.ts`. Check the role's `default.read` when the model has no explicit read grant. A Gelly file alone grants nothing. Open the referenced filter and check how it scopes the model to the session's store. Review missing grants, unfiltered reads and missing filter files against the intended access. Keep operator-only models private.
+
+Before the move and again before switching traffic, open the embedded app as a merchant. Check a known record in the list and detail view, then verify a second store cannot read it by ID or through a list or total. Developer and Internal API exports can succeed while a merchant gets `GGT_PERMISSION_DENIED`.
 
 On the new platform nothing does this unless you build it. Without it, `prisma.auditLog.findMany()` on an admin page returns the records of every store the app is installed on, not only the store viewing the page.
 
