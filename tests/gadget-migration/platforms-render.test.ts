@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, describe, it } from "node:test";
+import { parseYaml } from "../../skills/gadget/gadget-migration/scripts/checks/read-config.ts";
 import { preflight } from "../../skills/gadget/gadget-migration/scripts/preflight.ts";
 import { block } from "./platform-blocks.ts";
 
@@ -65,6 +66,14 @@ describe("Render checks on render-bad", () => {
 
   it("reports nothing else", () => {
     assert.equal(findings.length, expected.length, findings.map(where).join("\n"));
+  });
+
+  it("fixes the RLS bypass without sharing the runtime URL with previews", () => {
+    const fix = findings.find((f) => f.id === "render/owner-skips-rls")!.fix;
+    assert.match(fix, /DATABASE_URL.*sync: false.*each service/);
+    assert.match(fix, /DIRECT_DATABASE_URL.*migrations/);
+    assert.match(fix, /preview/i);
+    assert.doesNotMatch(fix, /in a dashboard environment group/);
   });
 
   it("gives the error text a reader will see", () => {
@@ -173,11 +182,81 @@ describe("native Node services with a SQL schema", () => {
 });
 
 describe("the Blueprint in render.md", () => {
+  it("isolates the runtime URLs and gives only the migrating web services direct access", () => {
+    const { environments } = parseYaml(block("render.md", "render.yaml")).projects[0];
+    assert.deepEqual(environments.map((env: any) => env.name), ["production", "staging"]);
+    const urls = (node: any, key: string) => (node.envVars ?? []).filter((v: any) => v.key === key);
+    for (const env of environments) {
+      for (const group of env.envVarGroups) assert.deepEqual(urls(group, "DATABASE_URL"), []);
+      const consumers = env.services.filter((s: any) => s.type === "web" || s.type === "worker");
+      assert.deepEqual(consumers.map((s: any) => s.type).sort(), ["web", "worker"]);
+      for (const service of consumers) {
+        assert.deepEqual(urls(service, "DATABASE_URL"), [{ key: "DATABASE_URL", sync: false }], service.name);
+        const direct = { key: "DIRECT_DATABASE_URL", fromDatabase: { name: env.databases[0].name, property: "connectionString" } };
+        assert.deepEqual(urls(service, "DIRECT_DATABASE_URL"), service.type === "web" ? [direct] : [], service.name);
+      }
+    }
+  });
+
   it("passes the Render checks, apart from the reminder about its cron job", () => {
     const dir = copyOf("render-good");
     writeFileSync(join(dir, "render.yaml"), block("render.md", "render.yaml"));
     const findings = renderFindings(dir);
     assert.deepEqual(findings.map((f) => `${f.severity} ${f.id}`), ["manual render/cron-job"]);
+  });
+});
+
+describe("database URLs in Render environment groups", () => {
+  function check({ linked = false, local = false, setting = "" } = {}) {
+    const dir = copyOf("render-good");
+    const yaml = `services:
+  - type: web
+    name: test-web
+    runtime: docker
+    healthCheckPath: /healthz
+    dockerCommand: npm run start
+    preDeployCommand: npx prisma migrate deploy
+    envVars:
+      - key: DIRECT_DATABASE_URL
+        fromDatabase: { name: my-app-db, property: connectionString }
+      - fromGroup: my-app-config
+      ${linked ? "- fromGroup: my-app-secrets" : ""}
+      ${local ? "- { key: DATABASE_URL, sync: false }" : ""}
+envVarGroups:
+  - name: my-app-config
+    envVars:
+      - { key: APP_ENV, value: test }
+      ${setting ? "- { key: DATABASE_URL, " + setting + " }" : ""}
+`;
+    writeFileSync(join(dir, "render.yaml"), yaml);
+    return renderFindings(dir);
+  }
+
+  it("asks for a dashboard check only when a linked group could supply a missing runtime URL", () => {
+    const findings = check({ linked: true });
+    assert.deepEqual(findings.map((f) => [f.id, f.severity]), [["render/shared-database-url", "manual"]]);
+    assert.match(findings[0].message, /my-app-secrets/);
+    assert.deepEqual(check({ linked: true, local: true }), []);
+    assert.deepEqual(check(), []);
+  });
+
+  it("flags a visible shared URL without printing its value or recommending a shared secret", () => {
+    for (const [setting, id] of [
+      ["value: postgres://secret.example/test", "render/shared-database-url"],
+      ["sync: false", "render/env-group-secret"],
+      ["fromDatabase: { name: my-app-db, property: connectionString }", "render/env-group-reference"],
+    ]) {
+      const findings = check({ setting });
+      assert.deepEqual(findings.map((f) => f.id), [id]);
+      assert.match(findings[0].fix, /DATABASE_URL.*sync: false.*each service/);
+      assert.doesNotMatch(JSON.stringify(findings), /secret\.example/);
+    }
+  });
+
+  it("distinguishes a preview override from a copy of the same URL", () => {
+    const setting = "value: postgres://db/live, previewValue: postgres://db/";
+    assert.deepEqual(check({ setting: setting + "test" }), []);
+    assert.deepEqual(check({ setting: setting + "live" }).map((f) => f.id), ["render/shared-database-url"]);
   });
 });
 

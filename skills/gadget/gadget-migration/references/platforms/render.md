@@ -29,13 +29,14 @@ node path/to/skills/gadget-migration/scripts/preflight.ts path/to/new-app --plat
 | `render/health-check`, `render/single-instance` | A web service with no `healthCheckPath`, or one instance in production | `curl -sS -o /dev/null -w '%{http_code}\n' https://app.example.com/healthz` prints `200` |
 | `render/open-to-internet` | A database with no `ipAllowList`, or any `0.0.0.0/0` entry | |
 | `render/env-group-secret`, `render/env-group-reference` | `sync: false` in a Blueprint environment group (never set), or a group that references a database or service (fails validation) | |
+| `render/shared-database-url` | A group sets the app's database URL, or a service may get it from a group outside the Blueprint | Check linked groups in the dashboard. Remove the runtime URL from them and verify each preview connects to its own database. |
 | `render/region` | A service that reads a database or service in another region | |
 | `render/free-plan`, `render/disk` | `plan: free` on a production service or database, whose limits are on [Render's free instance page](https://render.com/docs/free), and a persistent disk used as file storage | |
 | `render/cron-job` | Every cron job: it runs from the moment a sync creates it | Add it in the cutover's **Move tokens** step only |
 | `render/workflows-start` | `startTask` called outside a rate-limited queue job, so a burst over the workspace's [start limit](https://render.com/docs/workflows-limits#api-rate-limits) gets `429` errors nothing retries | Copy the slug from the task's page in the dashboard |
 | `render/blueprint-unreadable` | A `render.yaml` the script can't parse | Validate it as `render-blueprints` describes, or against the JSON schema at https://render.com/schema/render.yaml.json, which needs no login |
 
-Three checks need Render itself:
+Run these additional checks in Render.
 
 - **The worker heard its eviction warning:** `render logs --resources <worker-service-id> --text "Eviction policy" --limit 5` prints nothing on a correct Key Value. BullMQ logs the warning once per connection.
 - **A limit that must hold during deploys:** `render kv-cli my-app-queue`, then `HGET bull:external:meta concurrency`. It prints the global concurrency, or nothing when the only limit is each worker's `concurrency` option, which the deploy overlap doubles.
@@ -56,7 +57,13 @@ Three checks need Render itself:
 
 ### A Blueprint with production and staging
 
-Each environment has its own database, Key Value, and Shopify app. Validate it as `render-blueprints` describes; the JSON schema at https://render.com/schema/render.yaml.json needs no login.
+Each environment has its own database, Key Value, and Shopify app. Validate the Blueprint as `render-blueprints` describes. The [JSON schema](https://render.com/schema/render.yaml.json) needs no login.
+
+Set `DATABASE_URL` with `sync: false` on each web service and worker. Enter that environment's [app role URL](https://docs.gadget.dev/guides/moving-to-another-platform/render#rewrite-permissions-and-shop-tenancy) on each service. Keep `DIRECT_DATABASE_URL` on the web service for migrations with the database owner. Test the app role through the pool on staging before switching.
+
+[Render previews](https://render.com/docs/preview-environments) can inherit values from dashboard groups. Keep database URLs and other production-only credentials out of those groups. Render omits `sync: false` values from previews, so give each preview its own credentials. For an [existing Blueprint](https://render.com/docs/blueprint-spec#prompting-for-secret-values), set the value manually on each service before removing the old group entry. Updating the YAML alone won't move the secret.
+
+Supply `SHOPIFY_API_KEY` and `SHOPIFY_API_SECRET` to the web service and worker, and `RENDER_API_KEY` to the worker that starts Workflows. Use the same per-service pattern for secrets that previews must never receive. Omit the dashboard group links if you have no secrets to share.
 
 ```yaml
 # in render.yaml
@@ -66,8 +73,7 @@ projects:
       - name: production
         envVarGroups:
           # values only: a group defined here can't hold sync: false secrets or reference a database.
-          # my-app-secrets is created in the dashboard: SHOPIFY_API_KEY, SHOPIFY_API_SECRET, RENDER_API_KEY, and
-          # DATABASE_URL, the pool URL of a role you create, because fromDatabase's user owns the tables and skips their policies
+          # Create my-app-secrets in the dashboard only for values safe to share with previews.
           - name: my-app-config
             envVars:
               - { key: APP_ENV, value: production }
@@ -87,6 +93,8 @@ projects:
             autoDeployTrigger: checksPass
             domains: [app.example.com]
             envVars:
+              - key: DATABASE_URL
+                sync: false
               # migrations run as the default user, which owns the tables
               - key: DIRECT_DATABASE_URL
                 fromDatabase: { name: my-app-db, property: connectionString }
@@ -104,6 +112,8 @@ projects:
             maxShutdownDelaySeconds: 300
             autoDeployTrigger: checksPass
             envVars:
+              - key: DATABASE_URL
+                sync: false
               - key: REDIS_URL
                 fromService: { type: keyvalue, name: my-app-queue, property: connectionString }
               - fromGroup: my-app-config
@@ -152,12 +162,13 @@ projects:
             preDeployCommand: npx prisma migrate deploy
             domains: [staging.example.com]
             envVars:
+              - key: DATABASE_URL
+                sync: false
               - key: DIRECT_DATABASE_URL
                 fromDatabase: { name: my-app-staging-db, property: connectionString }
               - key: REDIS_URL
                 fromService: { type: keyvalue, name: my-app-staging-queue, property: connectionString }
               - fromGroup: my-app-staging-config
-              # the staging Shopify app's key and secret, and the app role's DATABASE_URL, created in the dashboard
               - fromGroup: my-app-staging-secrets
           - type: worker
             name: my-app-staging-worker
@@ -167,6 +178,8 @@ projects:
             dockerCommand: node build/worker.js
             maxShutdownDelaySeconds: 300
             envVars:
+              - key: DATABASE_URL
+                sync: false
               - key: REDIS_URL
                 fromService: { type: keyvalue, name: my-app-staging-queue, property: connectionString }
               - fromGroup: my-app-staging-config
@@ -186,7 +199,7 @@ projects:
             ipAllowList: []
 ```
 
-The Dockerfile needs `RUN npx prisma generate` after `COPY . .`, because `npm run start` skips the template's `docker-start` ([common.md](common.md)). The app's own role is the one the guide's [Rewrite permissions and shop tenancy](https://docs.gadget.dev/guides/moving-to-another-platform/render#rewrite-permissions-and-shop-tenancy) creates; test it through the pool on staging, because Render doesn't say whether its pool accepts roles you create. The file puts 2 environments in one project, and how many a project can have depends on the workspace's plan, on Render's [pricing page](https://render.com/pricing).
+The Dockerfile needs `RUN npx prisma generate` after `COPY . .`, because `npm run start` skips the template's `docker-start` ([common.md](common.md)). The file puts 2 environments in one project, and how many a project can have depends on the workspace's plan, on Render's [pricing page](https://render.com/pricing).
 
 The cron job only adds a job, so Render's one copy at a time covers that script and not the work: a job that outlasts its interval runs alongside the next one on a worker that takes more than one job at a time. Take the transaction-level advisory lock from [background-jobs.md](../background-jobs.md#scheduled-actions) in the job the worker runs.
 

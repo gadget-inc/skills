@@ -342,6 +342,8 @@ function blueprintFindings(repo: Repo, doc: any): Finding[] {
 
   // row-level security as the database's own user, which runs the migrations and so owns the tables
   const appVar = url ?? "DATABASE_URL";
+  const migrationVar = directUrl ?? "DIRECT_DATABASE_URL";
+  const runtimeUrlFix = `Set ${appVar} with sync: false on each service that uses the database. Enter the app role's URL separately for each environment and keep it out of shared groups so previews can't inherit it.`;
   if (services.some((s) => (Array.isArray(s.node.envVars) ? s.node.envVars : []).some((e: any) => e?.key === appVar && e.fromDatabase))) {
     const table = (raw: string) => raw.replace(/"/g, "").split(".").pop()!.toLowerCase();
     const sqlFiles = repo.find(/\.sql$/);
@@ -356,23 +358,50 @@ function blueprintFindings(repo: Repo, doc: any): Finding[] {
           file,
           line: lineAt(sql, match.index!),
           message: `${table(match[1])} has row-level security, and the app's ${appVar} comes from fromDatabase, which connects as the database's own user. That user runs the migrations, so it owns the table and skips its policies: a query with no store set returns every store's rows.`,
-          fix: `Connect the web service and worker as a role you create with create user, with grants and alter default privileges, and put its URL in a dashboard environment group. Keep DIRECT_DATABASE_URL on the default user for migrations. Forcing row-level security on ${table(match[1])} instead also applies the policies to the default user, but then data migrations and the load script, which set no store, read and change 0 rows, and their inserts fail with new row violates row-level security policy.`,
+          fix: `Create a separate app role with CREATE USER, GRANT and ALTER DEFAULT PRIVILEGES. ${runtimeUrlFix} Keep ${migrationVar} on the default user for migrations. Forcing row-level security on ${table(match[1])} also restricts migrations and imports that run without a store.`,
           docs: `${GUIDE}#rewrite-permissions-and-shop-tenancy`,
         });
       }
     }
   }
 
-  // environment groups
-  for (const group of all.filter((r) => r.kind === "group")) {
+  // A group created in the dashboard can supply the same URL to previews. Its keys aren't in this file.
+  const groups = all.filter((r) => r.kind === "group");
+  for (const service of services) {
+    const vars = service.node.envVars;
+    if (!Array.isArray(vars) || vars.some((v) => v?.key === appVar)) continue;
+    const usesPrisma = url && ["web", "worker", "pserv"].includes(service.node.type);
+    if (!usesPrisma && !vars.some((v) => v?.key === migrationVar)) continue;
+    const external = vars.filter((v) => v?.fromGroup && !groups.some((g) => name(g) === v.fromGroup));
+    if (!external.length) continue;
+    push({
+      id: "render/shared-database-url",
+      severity: "manual",
+      line: keyLine(external[0], "fromGroup"),
+      message: `${name(service)} has no service-level ${appVar}. Check the linked groups in the dashboard (${external.map((v) => v.fromGroup).join(", ")}) for a database URL that previews could inherit.`,
+      fix: runtimeUrlFix,
+      docs: `${GUIDE}#environment-variables`,
+    });
+  }
+  for (const group of groups) {
     for (const entry of Array.isArray(group.node.envVars) ? group.node.envVars : []) {
+      if (entry?.key === appVar && entry.value && (entry.previewValue == null || entry.previewValue === entry.value)) {
+        push({
+          id: "render/shared-database-url",
+          severity: "warning",
+          line: keyLine(entry, "key"),
+          message: `Environment group ${name(group)} sets ${appVar} to a value that preview environments can inherit.`,
+          fix: runtimeUrlFix,
+          docs: `${GUIDE}#environment-variables`,
+        });
+      }
       if (entry?.sync === false) {
         push({
           id: "render/env-group-secret",
           severity: "error",
           line: keyLine(entry, "sync") ?? keyLine(entry, "key"),
           message: `${entry.key} in environment group ${name(group)} has sync: false, which Render doesn't allow in a group, so the variable never gets a value.`,
-          fix: "Create the group that holds secrets in the dashboard and link it with fromGroup, or put the sync: false variable on each service.",
+          fix: entry.key === appVar ? runtimeUrlFix : `Move ${entry.key} to each service that needs it and set sync: false there.`,
           docs: `${GUIDE}#environment-variables`,
         });
       }
@@ -383,7 +412,7 @@ function blueprintFindings(repo: Repo, doc: any): Finding[] {
           severity: "error",
           line: keyLine(entry, reference),
           message: `Environment group ${name(group)} uses ${reference}, and a group can't reference a database, a service, or another group, so the Blueprint fails validation.`,
-          fix: `Move ${entry.key ?? "this variable"} to each service's envVars, with ${reference} there.`,
+          fix: entry.key === appVar ? runtimeUrlFix : `Move ${entry.key ?? "this variable"} to each service's envVars, with ${reference} there.`,
           docs: `${GUIDE}#environment-variables`,
         });
       }
