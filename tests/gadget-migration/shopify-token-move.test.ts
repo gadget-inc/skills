@@ -80,6 +80,16 @@ function expectReport(result: ReturnType<typeof run>, statuses: Record<string, s
 after(() => workDirs.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
 
 describe("the token move script in shopify-tokens.md", () => {
+  it("keeps the destination pair after a late exchange attempt saved nothing on Gadget", () => {
+    const dir = project([expiring("a")]);
+    expectReport(run(dir), { a: "moved" });
+    const saved = sessions(dir);
+    assert.equal(Object.keys(saved).length, 1);
+    expectReport(run(dir), { a: "existing" });
+    assert.deepEqual(sessions(dir), saved);
+    assert.equal(lines(join(dir, "fetches.log")).length, 0);
+  });
+
   it("saves an expiring pair as the template's offline session, then clears Gadget's refresh token", () => {
     const dir = project([expiring("a")]);
     const result = run(dir);

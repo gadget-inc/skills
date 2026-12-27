@@ -53,7 +53,13 @@ A copied non-expiring token can stop working without warning if Gadget exchanges
 6. If the store has a non-expiring token, exchange it for an expiring pair and save that. The exchange revokes Gadget's copy at once. On apps below API version 2026-04, set Gadget's off switch first ([cutover.md](cutover.md) steps 4 and 7), because Gadget's next sync runs the store's `uninstall` action when it finds the token revoked.
 7. From then on, the new app refreshes every store before its refresh token expires, including quiet stores.
 
-Here is what a page left open does: a merchant opens the app at 09:00, the switch is at 10:00, and the store's tokens move at 10:30, which empties `refreshToken` on Gadget's record. At 14:00 the merchant saves from the 09:00 page. Gadget sees a session token for a store with an empty refresh token, logs `shop on 2026-04+ is missing one or more expiring-token fields; running token exchange to upgrade`, and runs a token exchange that retires the new app's refresh token. Gadget's off switch doesn't stop this, because Gadget authenticates the request before any action code runs. So after the move, search Gadget's logs for `running token exchange to upgrade`. Each entry names a store in `shopifyDomain`, and that store is back on Gadget's tokens. Once its requests to Gadget stop, delete the new app's offline session for that store and run the move script again, which copies Gadget's new pair and clears Gadget's copy, then check that the new app's next refresh for the store succeeds. This repair wasn't run end to end for this skill.
+After the switch, an old browser tab can still send a session token to Gadget before your action code runs. Search for `running token exchange to upgrade` by `shopifyDomain`. The log precedes both backoff and the exchange request. It cannot tell you whether the exchange succeeded.
+
+1. Hold offline jobs and stop old traffic and competing refreshes for that store. **Keep the destination session.** Check both stores of credentials without logging secrets.
+2. Verify the destination installation with an Admin API read, a controlled refresh and another read. Persist the rotated pair. If that succeeds, keep it. If the result is uncertain, pause and investigate.
+3. If Shopify rejects that pair and Gadget saved a replacement, verify the replacement the same way. Replace the destination session atomically only if it has not changed. Read it back and compare the pair and expiry times before clearing Gadget's copy. If neither pair works, have the merchant reopen the new app. Repeat verification before releasing jobs.
+
+Before exchanging a non-expiring token, check the [rollback plan](cutover.md#moving-back). Connections before Shopify API 2026-04 lack the fields to take back an expiring pair.
 
 These two functions do the refresh and the exchange with one request each:
 

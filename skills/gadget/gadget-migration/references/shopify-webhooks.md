@@ -129,12 +129,43 @@ Run this block in the worker for order writes. Resolve `shopId` from `job.data.s
 
 ## Ignore stale payloads
 
+A delayed update or bulk result can recreate a deleted order because there is no timestamp left to compare. Keep the deleted IDs for each store. Use the same [shop isolation](shop-tenancy.md) as for orders and grant your worker only select and insert on this table. Keep markers while an old delivery, retry or snapshot can still arrive. Include them in store cleanup.
+
+```sql
+-- in db/migrations/deleted_shopify_order.sql
+create table deleted_shopify_order (
+  shop_id bigint not null,
+  order_id bigint not null,
+  primary key (shop_id, order_id)
+);
+alter table deleted_shopify_order enable row level security;
+create policy shop_orders_deleted on deleted_shopify_order
+  using (shop_id = nullif(current_setting('app.shop_id', true), '')::bigint);
+```
+
+Use one shop-scoped transaction at `READ COMMITTED` for each handler below. Take the shared store lock before the per-order lock. The [delete sweep](shopify-sync.md#delete-records-shopify-deleted-before-the-switch) takes the matching exclusive store lock. Run the writes as separate statements after acquiring the locks so they see any deletion that committed while waiting.
+
+For `orders/delete`, record the deletion even if the initial import has not reached this order yet. Delete children by cascade or in this transaction.
+
+```typescript
+// in app/jobs/handleOrderDeleted.server.ts
+const orderId = payload.id;
+await client.query("select pg_advisory_xact_lock_shared(hashtextextended($1, 0))", [`order-sweep:${shopId}`]);
+await client.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`order:${shopId}:${orderId}`]);
+await client.query(
+  "insert into deleted_shopify_order (shop_id, order_id) values ($1, $2) on conflict do nothing",
+  [shopId, orderId]
+);
+await client.query("delete from shopify_order where shop_id = $1 and id = $2", [shopId, orderId]);
+```
+
 Make the timestamp check part of the write so two workers can't race between reading and writing. Bind Shopify's `updated_at` to `$5` and `created_at` to `$6`. Preserve the original creation time for the [order deletion window](shopify-sync.md#delete-records-shopify-deleted-before-the-switch).
 
 ```sql
 -- in app/sql/upsert_order_from_webhook.sql
 insert into shopify_order (id, shop_id, total_price, financial_status, shopify_updated_at, shopify_created_at)
-values ($1, $2, $3, $4, $5, $6)
+select $1::bigint, $2::bigint, $3, $4, $5, $6
+where not exists (select from deleted_shopify_order where shop_id = $2 and order_id = $1)
 on conflict (id) do update
   set total_price = excluded.total_price,
       financial_status = excluded.financial_status,
@@ -144,14 +175,15 @@ on conflict (id) do update
      or shopify_order.shopify_updated_at < excluded.shopify_updated_at;
 ```
 
-With Prisma, run it with `prisma.$executeRaw`, because Prisma's `upsert` has no conditional update. `$executeRaw` returns the number of rows written, so `0` means the payload was stale.
+With Prisma, run it with `prisma.$executeRaw`, because Prisma's `upsert` has no conditional update. `$executeRaw` returns the number of rows written, so `0` means the order was deleted or the payload was stale.
 
 When the two timestamps are equal, this keeps the stored row, which is what Gadget did for most webhooks. `updated_at` only has one-second precision, so two changes in the same second share a timestamp. Gadget's reconciliation compared fields in that case, and so should yours:
 
 ```sql
 -- in app/sql/upsert_order_from_reconciliation.sql
 insert into shopify_order (id, shop_id, total_price, financial_status, shopify_updated_at, shopify_created_at)
-values ($1, $2, $3, $4, $5, $6)
+select $1::bigint, $2::bigint, $3, $4, $5, $6
+where not exists (select from deleted_shopify_order where shop_id = $2 and order_id = $1)
 on conflict (id) do update
   set total_price = excluded.total_price,
       financial_status = excluded.financial_status,
@@ -206,7 +238,8 @@ const orderId = payload.id;
 const values = [orderId, shopId, payload.total_price, payload.financial_status, payload.updated_at, payload.created_at ?? null];
 const upsert = source === "reconciliation" ? upsertOrderFromReconciliation : upsertOrderFromWebhook;
 // orders/create and orders/updated can run at the same moment, and `for update` can't lock a row that isn't there yet
-await client.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`order:${orderId}`]);
+await client.query("select pg_advisory_xact_lock_shared(hashtextextended($1, 0))", [`order-sweep:${shopId}`]);
+await client.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`order:${shopId}:${orderId}`]);
 const before = await client.query(
   "select financial_status, shopify_updated_at = $2::timestamptz as same_version from shopify_order where id = $1 for update",
   [orderId, payload.updated_at]

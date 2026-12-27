@@ -29,9 +29,9 @@ node path/to/skills/gadget-migration/scripts/preflight.ts path/to/new-app --plat
 
 What the script can't see:
 
-- **The connections as Hookdeck has them.** `HOOKDECK_API_KEY=... node scripts/hookdeck.ts audit` reports a source that isn't `SHOPIFY`, a missing retry or deduplicate rule, a window in seconds, a transform rule, a destination path, path forwarding left on toward Gadget, auth other than Hookdeck's signature, and a paused connection.
+- **The connections as Hookdeck has them.** `HOOKDECK_API_KEY=... node --import tsx scripts/hookdeck.ts audit` reports a source that isn't `SHOPIFY`, a missing retry or deduplicate rule, a window in seconds, a transform rule, a destination path, path forwarding left on toward Gadget, auth other than Hookdeck's signature, and a paused connection.
 - **Webhooks Hookdeck rejected.** After the first real webhook, `hookdeck gateway request list --rejection-cause VERIFICATION_FAILED --output json` should list nothing.
-- **A store's webhooks still on their way to Gadget.** `node scripts/hookdeck.ts pending store-a.myshopify.com` lists the store's events on the Gadget connections that are queued, waiting for a retry, held, or failed.
+- **A store's webhooks still on their way to Gadget.** `node --import tsx scripts/hookdeck.ts pending store-a.myshopify.com` lists the store's events on the Gadget connections that are queued, waiting for a retry, held, or failed.
 - **Throughput.** Hookdeck delivers to each destination no faster than the project's throughput limit. The project's [Quotas](https://dashboard.hookdeck.com/settings/project/quotas) page shows it, and a delivery policy above it has no effect.
 - **The header prefix.** A custom prefix in the project settings renames `x-hookdeck-signature`, and the route's check then rejects every delivery. Keep the default.
 - **Cleanup against retention.** `select min(processed_at), count(*) from processed_webhook;` should show nothing older than the cleanup's window, and that window must be longer than the retention your plan gives, on Hookdeck's [pricing page](https://hookdeck.com/pricing).
@@ -78,16 +78,16 @@ The check constraint turns a typo such as `Store-A.myshopify.com ` into an error
 
 ### Filters, audit, pending events, and delivery groups
 
-One script, with Prisma from Shopify's template for the table. `filters` prints what it would write; `filters --apply` writes it and reads back what Hookdeck stored:
+Install `tsx` on the host running this script and use the Shopify template's Prisma client. For a staged move, list **every** Gadget connection in `GADGET`, including compliance even on frameworks before 1.7. Use the subscription paths configured for your app. Keep a test store on the new route so the filter always has a member. Run `filters` for a preview. Apply one side at a time, checking each result before changing the other.
 
 ```typescript
 // in scripts/hookdeck.ts
-// HOOKDECK_API_KEY=... node scripts/hookdeck.ts audit | filters [--apply] | pending <shop-domain> | groups <destination-id> --apply
+// HOOKDECK_API_KEY=... node --import tsx scripts/hookdeck.ts audit | filters [new|gadget] [--apply] | pending <shop-domain> | groups <destination-id> --apply
 // The API key is the project's, from its Secrets settings. Each environment has its own project.
 import prisma from "../app/db.server";
 
-// the new app's connection, and for a store-by-store move on framework 1.7+, one connection to Gadget per subscription,
-// with the path of the new app's matching subscription. Leave GADGET empty if every store moves at once.
+// Include every Gadget subscription routed through Hookdeck, including compliance on older frameworks.
+// Replace the example with your connection names and corresponding subscription paths.
 const NEW_APP = "shopify-to-new-app";
 const GADGET: Record<string, string> = { "shopify-to-gadget-orders-updated": "/webhooks/orders/updated" };
 
@@ -116,7 +116,7 @@ async function hookdeck<T>(path: string, init: { method?: string; body?: unknown
 const connections = async () => (await hookdeck<{ models: Connection[] }>("/connections?limit=255")).models;
 const canonical = (v: unknown): string => (v && typeof v === "object" ? Array.isArray(v) ? `[${v.map(canonical).join(",")}]` : `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical((v as any)[k])}`).join(",")}}` : JSON.stringify(v));
 
-// Both sides' filters from one list, so every store is in exactly one of them.
+// Build both sides from the same list. During the handoff, deliveries overlap.
 export function storeFilters(moved: string[]) {
   const domains = [...new Set(moved.map((d) => d.trim().toLowerCase()))].sort();
   const bad = domains.filter((d) => !/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(d));
@@ -130,7 +130,9 @@ export function storeFilters(moved: string[]) {
 // A PUT with rules replaces the whole array, so swap the filter and keep the retry and deduplicate rules.
 export const withFilter = (rules: Rule[], filter: Rule) => (rules.some((r) => r.type === "filter") ? rules.map((r) => (r.type === "filter" ? filter : r)) : [filter, ...rules]);
 
-export async function writeFilters(moved: string[], apply = false) {
+export async function writeFilters(moved: string[], target?: "new" | "gadget") {
+  if (target !== undefined && target !== "new" && target !== "gadget") throw new Error("Choose new or gadget");
+  if (!Object.keys(GADGET).length) throw new Error("Configure the Gadget connections before moving a store");
   const { newApp, gadget } = storeFilters(moved);
   const byName = new Map((await connections()).map((c) => [c.name, c]));
   const out: string[] = [];
@@ -139,10 +141,11 @@ export async function writeFilters(moved: string[], apply = false) {
     if (!connection) throw new Error(`no Hookdeck connection named ${name}`);
     if (!connection.rules.some((r) => r.type === "retry")) throw new Error(`${name} has no retry rule: add one before writing filters`);
     const rules = withFilter(connection.rules, filter);
-    if (!apply) {
+    if (!target) {
       out.push(`${name}: ${JSON.stringify(rules)}`);
       continue;
     }
+    if ((name === NEW_APP) !== (target === "new")) continue;
     const saved = await hookdeck<Connection>(`/connections/${connection.id}`, { method: "PUT", body: { rules } });
     if (canonical(saved.rules) !== canonical(rules)) throw new Error(`${name}: Hookdeck stored different rules than the ones sent`);
     out.push(`${name}: wrote ${moved.length} stores`);
@@ -181,7 +184,13 @@ export async function audit() {
 
 // A store's events on the Gadget connections that haven't been delivered. Empty means step 4 can go on to Gadget's Queues page.
 export async function pending(shop: string) {
-  const ids = (await connections()).filter((c) => c.name !== null && c.name in GADGET).map((c) => c.id);
+  const byName = new Map((await connections()).map((c) => [c.name, c.id]));
+  const ids = Object.keys(GADGET).map((name) => {
+    const id = byName.get(name);
+    if (!id) throw new Error(`no Hookdeck connection named ${name}`);
+    return id;
+  });
+  if (!ids.length) throw new Error("Configure Gadget connections before checking pending deliveries");
   const headers = encodeURIComponent(JSON.stringify({ "x-shopify-shop-domain": shop }));
   const events: { id: string; status: string }[] = [];
   for (const id of ids) {
@@ -206,15 +215,16 @@ if (process.argv[1]?.endsWith("hookdeck.ts")) {
   const [command, arg] = process.argv.slice(2);
   const apply = process.argv.includes("--apply");
   if (command === "filters") {
+    if (apply && arg !== "new" && arg !== "gadget") throw new Error("Choose filters new --apply or filters gadget --apply");
     const rows = await prisma.$queryRaw<{ shop_domain: string }[]>`select shop_domain from moved_store order by shop_domain`;
-    console.log((await writeFilters(rows.map((r) => r.shop_domain), apply)).join("\n"));
+    console.log((await writeFilters(rows.map((r) => r.shop_domain), apply && arg === "new" ? "new" : apply ? "gadget" : undefined)).join("\n"));
   } else if (command === "audit") {
     const problems = await audit();
     console.log(problems.join("\n") || "no problems found");
     process.exitCode = problems.length ? 1 : 0;
   } else if (command === "pending") console.log(await pending(arg));
   else if (command === "groups" && apply) console.log(await setDeliveryPolicy(arg));
-  else console.error("usage: node scripts/hookdeck.ts audit | filters [--apply] | pending <shop-domain> | groups <destination-id> --apply");
+  else console.error("usage: node --import tsx scripts/hookdeck.ts audit | filters [new|gadget] [--apply] | pending <shop-domain> | groups <destination-id> --apply");
   await prisma.$disconnect();
 }
 ```
@@ -260,13 +270,14 @@ if (process.argv[1]?.endsWith("prune-processed-webhooks.server.ts")) {
 
 The order in [cutover.md](../cutover.md) and the guide's [Cut over to the new platform](https://docs.gadget.dev/guides/moving-to-another-platform/hookdeck#cut-over-to-the-new-platform) hold. The connection is created and tested in the main guide's **Prepare**, its URLs go into `shopify.app.toml` in **Switch URLs and webhooks**, and the Gadget connections must have nothing pending before **Move tokens**. With the script, each step of [Move one store at a time](https://docs.gadget.dev/guides/moving-to-another-platform/hookdeck#move-one-store-at-a-time) becomes:
 
-- **Steps 2 and 3, stop its webhooks to Gadget and send them to the new app:** `insert into moved_store (shop_domain) values ('store-a.myshopify.com');`, then `node scripts/hookdeck.ts filters --apply`. Then delete the store's per-store subscriptions with [cutover.md](../cutover.md#delete-per-store-webhook-subscriptions)'s script and Gadget's token for the store: the metafield-model ones on framework 1.7+, all of them before 1.7, where `filters --apply` writes only the new app's filter and `pending` prints `[]` at once.
-- **Step 4, wait for Gadget:** repeat `node scripts/hookdeck.ts pending store-a.myshopify.com` until it prints `[]`, retry or note any `FAILED` events, then wait for Gadget's Queues page.
-- **Steps 5 and 6, move its tokens and reconcile it:** as the guide says, then remove the store's rows Shopify deleted while its webhooks went to Gadget or to neither app, with `deleteMissing` from [shopify-sync.md](../shopify-sync.md#delete-records-shopify-deleted-before-the-switch). A reconciliation never returns a deleted record.
+1. **Start receiving.** Pause processing and durably queue new deliveries for this store. Insert the domain into `moved_store` and freeze that list until the handoff finishes. Run `node --import tsx scripts/hookdeck.ts filters` to check both sides, then `node --import tsx scripts/hookdeck.ts filters new --apply`. Confirm the new app accepts and stores deliveries, including compliance, before removing any route.
+2. **Stop deliveries to Gadget.** Run `node --import tsx scripts/hookdeck.ts filters gadget --apply`. Check every connection. If a write fails, keep processing paused, inspect the stored rules and retry with the same list. Replace [per-store subscriptions](../cutover.md#delete-per-store-webhook-subscriptions) using Gadget's token and switch admin traffic.
+3. **Drain Gadget.** Run `node --import tsx scripts/hookdeck.ts pending store-a.myshopify.com` on every framework version. Resolve failures and wait for `[]`, then drain Gadget's Queues page.
+4. **Reconcile.** Reload this store's records and move its tokens. Import Gadget's completed work before replaying held deliveries. Deduplicate across the overlap, including emails and payment jobs. Check ignored requests and replay any missed deliveries to the correct connection within retention. Verify delivery, [reconcile deletes](../shopify-sync.md#delete-records-shopify-deleted-before-the-switch) and then release processing.
 
 Split scheduled work, the off switch, each store's filtered export, the source ID mapping, and records that belong to no store as [Moving stores in stages](../cutover.md#moving-stores-in-stages) describes.
 
-A store moves back with `delete from moved_store where shop_domain = '...'` and another `filters --apply` only while the new app holds no offline session for it. A merchant who opened the new app after the store moved already retired Gadget's refresh token, so copy the new app's tokens back to the store's `shopifyShop` record first, as in [Moving back](../cutover.md#moving-back). After the token move, every store is in that state.
+For rollback, pause both sides and follow [Moving back](../cutover.md#moving-back) first. Verify Gadget can serve the store, including offline refresh. Connections before Shopify API 2026-04 cannot accept an expiring pair. Remove the domain from `moved_store`, apply `filters gadget --apply` first and verify intake. Only then apply `filters new --apply`. Drain and deduplicate before restarting work.
 
 ## What wasn't verified
 

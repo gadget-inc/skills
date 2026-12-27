@@ -53,6 +53,7 @@ From S3, decompress `data.sql.gz` first. Use another schema, such as `gadget_exp
 - Ids, belongsTo fields, and numbers are `numeric` columns, and JSON Lines writes them as strings, to keep their precision. Rich text, files, role assignments, JSON, vectors, and multiple-value enums are `jsonb`.
 - A belongsTo field holds the parent's id under the field's name, such as `shop`. Rich text holds `{ markdown }`. Role assignments hold role keys, the `storageKey` of each role in `accessControl/permissions.gadget.ts`, such as `Role-Shopify-App` for `shopify-app-users`, so map them to the names your new code checks. File fields hold `fileName`, `mimeType`, and `byteSize`, plus the file's `path` in the export when it includes uploaded files.
 - Password fields, computed fields, and hasMany, hasOne, and hasManyThrough fields are left out. Export the join model of a hasManyThrough like any other model.
+- Direct PostgreSQL transfers and SQL dumps remove NUL characters from encrypted strings. Use JSON Lines to retain them and encode them for a destination that cannot store them in text.
 - Encrypted strings and Shopify access and refresh tokens are plaintext. Keep the export where only you can read it, encrypt those values again on the new platform, and delete the export files and schemas when you finish.
 
 ### It isn't a snapshot
@@ -252,7 +253,7 @@ The script writes one model to newline-delimited JSON, 250 records per request, 
 ```typescript
 // in scripts/export-model.ts
 import { Client } from "@gadget-client/my-app";
-import { appendFileSync, existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 
 // usage: node scripts/export-model.ts widget
 //        node scripts/export-model.ts billing/invoice 2026-11-01T00:00:00Z
@@ -284,7 +285,7 @@ async function fetchPage(after: string | undefined) {
   }
 }
 
-// A crash can leave a repeated page after the last checkpoint. Deduplicate by ID when staging.
+// Discard any unfinished page before fetching it again.
 let cursor: string | undefined;
 if (existsSync(checkpoint)) {
   const saved = JSON.parse(readFileSync(checkpoint, "utf8"));
@@ -299,6 +300,7 @@ if (existsSync(checkpoint)) {
   ) {
     throw new Error("Checkpoint does not match the query or partial output. Restart in a clean directory.");
   }
+  truncateSync(output, saved.bytes);
   cursor = saved.cursor;
 } else if (existsSync(output)) {
   throw new Error("Existing output without a checkpoint. Start in a clean directory.");
@@ -322,7 +324,7 @@ console.log(`exported ${exported} records this run from ${model}`);
 
 For a catch-up, pass the time you noted before the first Data export started. The file holds only records changed since, so it can't tell you what Gadget deleted. Use a clean directory for each new export or catch-up. To resume, keep the partial file and its checkpoint together. If either is missing or damaged, or the checkpoint came from an older script, restart in a clean directory.
 
-If an interrupted run has a checkpoint, resuming can repeat the last page. Stage the file into a table shaped like Data export's, keeping the newest copy of each id, and pass `export_schema=gadget_api_export` to the load script above. CSV mode with quote and delimiter characters that never appear in the file keeps the backslashes inside JSON strings:
+Resuming discards bytes after the saved checkpoint, including any partial record, then fetches that page again. Stage the file into a table shaped like Data export's, keeping the newest copy of each id, and pass `export_schema=gadget_api_export` to the load script above. CSV mode with quote and delimiter characters that never appear in the file keeps the backslashes inside JSON strings:
 
 ```sql
 -- in scripts/stage-widgets.sql
@@ -352,7 +354,7 @@ The Internal API returns some values differently from Data export: numbers as JS
 
 ## Uploaded files
 
-Select **Uploaded files attached to records** in a ZIP or S3 export, and keep `id` so each path includes the record's id, as in `uploads/widget/123/manual`. Each file field's `path` names its file, and `uploads.ndjson`, where the export has one, lists them all. Copy the objects to your storage and save each key, file name, MIME type, and size on its record. Public file URLs you stored elsewhere, such as in Shopify metafields or emails, should point at the new storage before you delete the Gadget app. Gadget doesn't guarantee they keep working after that. [files-and-storage.md](files-and-storage.md) covers uploads and downloads after the move.
+Select **Uploaded files attached to records** in a ZIP or S3 export, and keep `id` selected before clearing **Database records** so each path includes the record's id, as in `uploads/widget/123/manual`. Each file field's `path` names its file, and `uploads.ndjson`, where the export has one, lists them all. Copy the objects to your storage and save each key, file name, MIME type, and size on its record. Public file URLs you stored elsewhere, such as in Shopify metafields or emails, should point at the new storage before you delete the Gadget app. Gadget doesn't guarantee they keep working after that. [files-and-storage.md](files-and-storage.md) covers uploads and downloads after the move.
 
 ## Values that need care
 
@@ -383,7 +385,7 @@ Three models are not Shopify's data, so Shopify can't give them back:
 - **Leaving `id` out of a model's fields.** Every BelongsTo that points at the record breaks.
 - **Loading the `_loading` schema.** That export didn't finish.
 - **Changing models during an export.** A schema change fails it, so export again without changing models or fields. For a read timeout, export fewer models at a time. A failed PostgreSQL export is usually the hostname, credentials, CA, or permission to create schemas on the writable primary.
-- **Loading with plain inserts.** The final load and a restarted Internal API export both repeat rows. Upsert on `gadget_source_id`.
+- **Loading with plain inserts.** The final load can include records you already imported. Upsert on `gadget_source_id`.
 - **Treating the first export as final.** Records changed during it are stale or missing. Export again after writes stop.
 - **Deleting against a partial ID list.** An incomplete export makes live records look deleted. Verify the final export independently and check destination rows against their imported versions before deleting anything.
 - **Forgetting the sequence.** After the final load with preserved IDs, advance the sequence before allowing writes ([schema-mapping.md](schema-mapping.md)).

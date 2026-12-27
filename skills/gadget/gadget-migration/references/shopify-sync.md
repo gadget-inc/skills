@@ -1,5 +1,7 @@
 # Backfilling and reconciling Shopify data
 
+For apps managed in the Dev Dashboard, [enable bulk queries](https://shopify.dev/docs/apps/build/apis/graphql-admin/bulk-operations/queries) before starting. Re-enable them after 31 days without a bulk query. Verify access before pausing writes.
+
 ## What is this?
 
 Gadget kept Shopify models current in three ways: webhooks, a sync when a store installed the app (if the install action called `api.shopifySync.run`), and a daily reconciliation that looked back 25 hours for records your app didn't receive and ran your model actions for them. Shopify doesn't guarantee every webhook arrives and recommends reconciliation jobs, so the new app needs two jobs besides its webhook handlers:
@@ -288,6 +290,7 @@ import type { Pool } from "pg";
 
 // Deletes one store's rows whose ids a complete list from Shopify doesn't contain, and returns their ids.
 // Rename shopify_updated_at and shopify_created_at if your tables store Shopify's times under other names.
+// For orders, install db/migrations/deleted_shopify_order.sql from shopify-webhooks.md first.
 export async function deleteMissing(
   pool: Pool,
   { shopId, table, currentIds, listStartedAt, createdSince, maxDeletes = 100 }: { shopId: bigint; table: string; currentIds: Set<bigint>; listStartedAt: Date; createdSince?: Date; maxDeletes?: number }
@@ -305,6 +308,9 @@ export async function deleteMissing(
     await client.query("begin");
     // The shop policy reads this transaction-local setting on this connection.
     await client.query("select set_config('app.shop_id', $1, true)", [shopId.toString()]);
+    if (table === "shopify_order") {
+      await client.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`order-sweep:${shopId}`]);
+    }
     // a row updated after the list started stays, and so does a row with no Shopify time
     const { rows } = await client.query(
       `delete from ${table} as stored
@@ -319,6 +325,14 @@ export async function deleteMissing(
     if (rows.length > maxDeletes) {
       throw new Error(`would delete ${rows.length} rows from ${table} for shop ${shopId}, over maxDeletes ${maxDeletes}; check the list is complete before raising it`);
     }
+    if (table === "shopify_order" && rows.length) {
+      await client.query(
+        `insert into deleted_shopify_order (shop_id, order_id)
+         select $1::bigint, id from unnest($2::bigint[]) as deleted(id)
+         on conflict do nothing`,
+        [shopId.toString(), rows.map((row) => row.id)]
+      );
+    }
     await client.query("commit");
     return rows.map((row) => BigInt(row.id));
   } catch (error) {
@@ -331,6 +345,8 @@ export async function deleteMissing(
 ```
 
 `not exists` over `unnest` lets Postgres hash the list, so one statement handles a large store. `maxDeletes` rolls the delete back when it would remove more rows than you expect, because a list that left records out, such as one from a query with a filter you didn't mean or a bulk operation that stopped early, otherwise deletes them. Shopify's docs list `status` (`open`, `closed`, `cancelled`) as an optional filter on the GraphQL `orders` query and give no default, unlike the REST endpoint, which returns open orders unless asked; before the first sweep, compare the list's count with the store's order count on a development store. In a local test, a table of 1,000,000 orders and a list of 999,000 ids took 0.6 seconds and deleted the 1,000 missing rows.
+
+For orders, install the [deleted ID table and handler](shopify-webhooks.md#ignore-stale-payloads) before running this sweep. The sweep holds the store lock through the delete and marker insert. Run every import through the guarded writer, including retries. Adapt the marker and lock to each model you sweep.
 
 Use Shopify's creation time for the order window. Both the backfill and reconciliation select `createdAt`, and the webhook carries `created_at`. The [order upserts](shopify-webhooks.md#ignore-stale-payloads) save that value in `shopify_created_at`. If older imports left this column empty, backfill it before sweeping. The time your app inserted an order can be much later than Shopify's creation time. The window check preserves rows with unknown creation times.
 

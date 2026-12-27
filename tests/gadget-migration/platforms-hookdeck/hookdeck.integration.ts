@@ -209,7 +209,12 @@ describe("scripts/hookdeck.ts against a stand-in API", () => {
     const preview = await mod.writeFilters(["Store-A.myshopify.com ", "my-test-store.myshopify.com"]);
     assert.equal(requests.slice(before).filter((r) => r.method === "PUT").length, 0, "a dry run writes nothing");
     assert.match(preview[0], /^shopify-to-new-app: /);
-    assert.deepEqual(await mod.writeFilters(["store-a.myshopify.com", "my-test-store.myshopify.com"], true), ["shopify-to-new-app: wrote 2 stores", "shopify-to-gadget-orders-updated: wrote 2 stores"]);
+    const domains = ["store-a.myshopify.com", "my-test-store.myshopify.com"];
+    await assert.rejects(mod.writeFilters(domains, true), /Choose new or gadget/);
+    assert.deepEqual(await mod.writeFilters(domains, "new"), ["shopify-to-new-app: wrote 2 stores"]);
+    assert.deepEqual(requests.slice(before).filter((r) => r.method === "PUT").map((r) => r.path), ["/connections/web_new"]);
+    assert.deepEqual(connections[1].rules, [retry, dedupe]);
+    assert.deepEqual(await mod.writeFilters(domains, "gadget"), ["shopify-to-gadget-orders-updated: wrote 2 stores"]);
     const [app, gadget] = connections;
     // the retry and deduplicate rules survive the write
     assert.deepEqual(app.rules.map((r: any) => r.type), ["filter", "retry", "deduplicate"]);
@@ -225,7 +230,7 @@ describe("scripts/hookdeck.ts against a stand-in API", () => {
       assert.equal(passes(gadgetFilter, { ...event, path: "/webhooks/products/update" }), false);
     }
     // a second write replaces the filter in place
-    await mod.writeFilters(["store-a.myshopify.com", "my-test-store.myshopify.com", "store-b.myshopify.com"], true);
+    await mod.writeFilters(["store-a.myshopify.com", "my-test-store.myshopify.com", "store-b.myshopify.com"], "new");
     assert.deepEqual(app.rules.map((r: any) => r.type), ["filter", "retry", "deduplicate"]);
   });
 
@@ -243,18 +248,20 @@ describe("scripts/hookdeck.ts against a stand-in API", () => {
     assert.throws(() => mod.storeFilters([]), /insert your test store into moved_store first/);
     assert.throws(() => mod.storeFilters(["store-a.example.com"]), /not a myshopify\.com domain: store-a\.example\.com/);
     connections = [good()[0]];
-    await assert.rejects(mod.writeFilters(["store-a.myshopify.com"], true), /no Hookdeck connection named shopify-to-gadget-orders-updated/);
+    await assert.rejects(mod.pending("store-a.myshopify.com"), /no Hookdeck connection named/);
+    await assert.rejects(mod.writeFilters(["store-a.myshopify.com"], "gadget"), /no Hookdeck connection named shopify-to-gadget-orders-updated/);
     connections = good();
     connections[1].rules = [dedupe];
-    await assert.rejects(mod.writeFilters(["store-a.myshopify.com"], true), /shopify-to-gadget-orders-updated has no retry rule/);
+    await assert.rejects(mod.writeFilters(["store-a.myshopify.com"], "gadget"), /shopify-to-gadget-orders-updated has no retry rule/);
     connections = good();
     alterNextPut = true;
-    await assert.rejects(mod.writeFilters(["store-a.myshopify.com"], true), /Hookdeck stored different rules than the ones sent/);
+    await assert.rejects(mod.writeFilters(["store-a.myshopify.com"], "gadget"), /Hookdeck stored different rules than the ones sent/);
   });
 
   it("audits connections for each pitfall", async () => {
     connections = good();
-    await mod.writeFilters(["store-a.myshopify.com"], true);
+    await mod.writeFilters(["store-a.myshopify.com"], "new");
+    await mod.writeFilters(["store-a.myshopify.com"], "gadget");
     assert.deepEqual(await mod.audit(), []);
     connections = good();
     connections[0] = { ...connections[0], source: { type: "WEBHOOK" }, paused_at: "2026-11-10T00:00:00Z", rules: [{ ...retry, response_status_codes: ["500-599"] }, { ...dedupe, window: 3600 }, { type: "transform", transformation_id: "trs_1" }], destination: { id: "des_new", config: { url: "https://app.example.com/webhooks/orders/updated", auth_type: "BEARER_TOKEN" } } };

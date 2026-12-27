@@ -84,7 +84,7 @@ describe("prisma migrate deploy through a transaction-mode pool", { skip }, () =
 
     const holders = await admin(async (client) => {
       const { rows } = await client.query(
-        "select pid from pg_locks where locktype = 'advisory' and objid = 72707369 and granted and database = (select oid from pg_database where datname = $1)",
+        "select pid from pg_locks where locktype = 'advisory' and classid = 0 and objid = 72707369 and objsubid = 1 and granted and database = (select oid from pg_database where datname = $1)",
         [DATABASE]
       );
       return rows.map((r) => r.pid as number);
@@ -97,8 +97,13 @@ describe("prisma migrate deploy through a transaction-mode pool", { skip }, () =
     assert.match(second.output, /Error: P1002/);
     assert.match(second.output, /Timed out trying to acquire a postgres advisory lock \(SELECT pg_advisory_lock\(72707369\)\)\. Timeout: 10000ms\./);
 
-    // the fix from render.md: end the session that holds the lock
-    await admin((client) => client.query("select pg_terminate_backend(pid) from pg_locks where locktype = 'advisory' and objid = 72707369"));
+    // Only release this fixture's idle pooled session, never another database or a waiting migration.
+    await admin((client) => client.query(
+      `select pg_terminate_backend(l.pid) from pg_locks l join pg_stat_activity a using (pid)
+       where l.pid = $1 and a.datname = $2 and a.state = 'idle' and l.granted
+         and l.locktype = 'advisory' and l.classid = 0 and l.objid = 72707369 and l.objsubid = 1`,
+      [holders[0], DATABASE]
+    ));
     const third = migrate(direct);
     assert.equal(third.status, 0, third.output);
     assert.match(third.output, /No pending migrations to apply/);

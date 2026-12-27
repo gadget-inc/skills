@@ -14,6 +14,7 @@ before(async () => {
     create table shopify_order (id bigint primary key, shop_id bigint not null, total_price numeric, financial_status text, shopify_updated_at timestamptz, shopify_created_at timestamptz);
     create table shopify_order_line_item (id bigint primary key, shop_id bigint not null default 1, order_id bigint not null references shopify_order (id) on delete cascade, quantity int, sku text);
   `);
+  await admin.query(sql("shopify-webhooks.md", "db/migrations/deleted_shopify_order.sql"));
   await admin.query(sql("shopify-webhooks.md", "db/migrations/processed_webhook.sql"));
   await admin.query(sql("shopify-webhooks.md", "db/migrations/order_paid_work.sql"));
   await admin.query(sql("actions-and-transactions.md", "db/migrations/outbox.sql"));
@@ -267,6 +268,32 @@ describe("shopify-webhooks.md", { skip }, () => {
       assert.deepEqual(await rows(), []);
     });
 
+    it("prevents a late delivery, backfill or reconciliation from reviving a deleted order", async () => {
+      const remove = new AsyncFunction("client", "shopId", "payload", blocks("shopify-webhooks.md", "app/jobs/handleOrderDeleted.server.ts")[0]);
+      const order = { id: 805, total_price: "5.00", financial_status: "paid", updated_at: "2026-12-18T00:00:00Z" };
+      await handleOrderUpdated(1, order, { source: "backfill" });
+      const client = await admin.connect();
+      try {
+        await client.query("begin");
+        await remove(client, 1, order);
+        await remove(client, 1, order);
+        await remove(client, 1, { id: 806 }); // delete before the initial import
+        await client.query("commit");
+      } finally {
+        client.release();
+      }
+      for (const source of ["webhook", "backfill", "reconciliation"] as const) {
+        await handleOrderUpdated(1, order, { source });
+        assert.equal(await stored(order.id), undefined);
+      }
+      await handleOrderUpdated(1, { ...order, id: 806 }, { source: "backfill" });
+      assert.equal(await stored(806), undefined);
+      await handleOrderUpdated(2, { ...order, id: 806 }, { source: "backfill" });
+      assert.equal((await stored(806)).financial_status, "paid");
+      await admin.query("delete from shopify_order where id = 806");
+      assert.equal((await admin.query("select * from order_paid_work where order_id = 805")).rowCount, 0);
+    });
+
     it("carries Shopify creation times through the order writes into the 59-day delete sweep", async () => {
       const { orderFromGraphql } = await importBlock(sql("shopify-sync.md", "app/shopify/orderFromGraphql.server.ts"));
       const { deleteMissing } = await importBlock(sql("shopify-sync.md", "app/jobs/deleteMissing.server.ts"));
@@ -293,6 +320,8 @@ describe("shopify-webhooks.md", { skip }, () => {
         createdSince: new Date(listStartedAt.getTime() - 59 * 86400_000),
       });
       assert.deepEqual(deleted.map(Number).sort(), [24, 26, 28]);
+      await handleOrderUpdated(2, order(24, createdAt), { source: "backfill" });
+      await handleOrderUpdated(2, { ...webhook, id: 28 }, { source: "reconciliation" });
       const kept = await admin.query("select id::int from shopify_order where shop_id = 2 order by id");
       assert.deepEqual(kept.rows, [{ id: 25 }, { id: 27 }]); // old and unknown dates stay
     });

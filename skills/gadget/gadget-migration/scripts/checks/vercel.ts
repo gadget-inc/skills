@@ -285,7 +285,7 @@ function manualFindings(repo: Repo): Finding[] {
       file: "package.json",
       line: lineOf(repo.read("package.json") ?? "", `"${buildScript}"`),
       message: `The ${buildScript} script runs migrations, and Vercel runs it for preview deployments too. If Preview shares Production's DATABASE_URL, as it does after a plain vercel install neon, every branch's preview build migrates the production database.`,
-      fix: "Run vercel env ls and check that no DATABASE_URL or DATABASE_URL_UNPOOLED row lists Production and Preview together. Give Preview its own database, such as Neon's preview branching.",
+      fix: "Run vercel env ls and check that no DATABASE_URL or DATABASE_URL_UNPOOLED row lists Production and Preview together. Give Preview a separate test database. Neon previews copy the default branch. Make a test-only branch with separate passwords the default before importing production records.",
       docs: `${GUIDE}#map-your-models-to-database-tables`,
     });
   }

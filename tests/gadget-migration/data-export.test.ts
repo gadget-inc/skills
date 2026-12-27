@@ -111,19 +111,23 @@ describe("the Internal API export script in data-export.md", () => {
     assert.deepEqual(ids(join(dir, "widget.ndjson")), range(1, 5));
   });
 
-  it("repeats one page, and skips none, when a run dies before saving its cursor", () => {
-    const dir = project();
-    const died = run(dir, ["widget"], { FAKE_TOTAL: "600", FAKE_DIE_AFTER_PAGE: "2" });
-    assert.equal(died.status, 1);
-    assert.deepEqual(ids(join(dir, "widget.ndjson")), range(1, 500));
-    assert.equal(JSON.parse(readFileSync(join(dir, "widget.cursor"), "utf8")).cursor, "250");
+  for (const partial of [false, true]) {
+    it(`resumes a ${partial ? "partial" : "complete"} page written before the cursor was saved`, () => {
+      const dir = project();
+      const output = join(dir, "widget.ndjson");
+      const died = run(dir, ["widget"], { FAKE_TOTAL: "600", FAKE_DIE_AFTER_PAGE: "2" });
+      assert.equal(died.status, 1);
+      assert.deepEqual(ids(output), range(1, 500));
+      const checkpoint = JSON.parse(readFileSync(join(dir, "widget.cursor"), "utf8"));
+      assert.equal(checkpoint.cursor, "250");
+      if (partial) writeFileSync(output, readFileSync(output).subarray(0, checkpoint.bytes + 10));
 
-    const resumed = run(dir, ["widget"], { FAKE_TOTAL: "600", FAKE_DIE_AFTER_PAGE: "2" });
-    assert.equal(resumed.status, 0, resumed.stderr);
-    const exported = ids(join(dir, "widget.ndjson"));
-    assert.equal(exported.length, 850); // page 2 is in the file twice, which is why the load is an upsert
-    assert.deepEqual([...new Set(exported)].sort((a, b) => a - b), range(1, 600));
-  });
+      const resumed = run(dir, ["widget"], { FAKE_TOTAL: "600" });
+      assert.equal(resumed.status, 0, resumed.stderr);
+      assert.deepEqual(ids(output), range(1, 600));
+      assert.equal(existsSync(join(dir, "widget.cursor")), false);
+    });
+  }
 
   it("reaches a namespaced model and names its files after it", () => {
     const dir = project();

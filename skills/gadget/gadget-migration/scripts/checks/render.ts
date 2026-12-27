@@ -334,7 +334,7 @@ function blueprintFindings(repo: Repo, doc: any): Finding[] {
         line: keyLine(entry.fromDatabase, "property") ?? keyLine(entry, "fromDatabase"),
         message: `${entry.key} on ${name(service)} is the PgBouncer pool, and Prisma Migrate uses it. The pool keeps Migrate's session-level advisory lock on a server connection after Migrate exits, so the next deploy waits for that lock and fails.`,
         error: MIGRATE_LOCK_ERROR,
-        fix: `Set ${entry.key} from property: connectionString${directUrl ? "" : ', and add directUrl = env("DIRECT_DATABASE_URL") to the Prisma datasource'}. If a lock is already stuck, run select pg_terminate_backend(pid) from pg_locks where locktype = 'advisory' and objid = 72707369 on the direct URL.`,
+        fix: `Set ${entry.key} from property: connectionString${directUrl ? "" : ', and add directUrl = env("DIRECT_DATABASE_URL") to the Prisma datasource'}. Pause deploys, verify no migration is running and let the idle pooled connection close before retrying on the direct URL.`,
         docs: `${GUIDE}#connect-through-the-connection-pool`,
       });
     }

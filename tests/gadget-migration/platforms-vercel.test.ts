@@ -70,6 +70,12 @@ describe("Vercel checks on vercel-bad", () => {
     assert.equal(text("vercel/multipart-upload"), "413 FUNCTION_PAYLOAD_TOO_LARGE");
   });
 
+  it("explains that a preview database can inherit production data", () => {
+    const fix = findings.find((f) => f.id === "vercel/preview-database")!.fix;
+    assert.match(fix, /copy the default branch/);
+    assert.match(fix, /test-only branch with separate passwords/);
+  });
+
   it("mentions Inngest's bypass secret only when the app uses Inngest", () => {
     assert.match(findings.find((f) => f.id === "vercel/deployment-protection")!.fix, /protection bypass secret/);
   });

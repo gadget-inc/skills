@@ -208,7 +208,8 @@ At cutover, background actions with a future `startAt` wait in Gadget, and Gadge
 
 ```typescript
 // in scripts/requeue-scheduled-jobs.ts
-// run once, on the host: node scripts/requeue-scheduled-jobs.ts scheduled-jobs.json
+// Install tsx on the host, then run once with the job file.
+// node --import tsx scripts/requeue-scheduled-jobs.ts scheduled-jobs.json
 import { readFileSync } from "node:fs";
 import { enqueue } from "../app/services/jobs.server";
 

@@ -695,7 +695,7 @@ function poolingFindings(repo: Repo, commands: Gcloud[], findings: Finding[]) {
       line: c.line,
       message: `${where} turns on Managed Connection Pooling, and ${serviceName(c) ?? c.positional[3]} reaches the database through the built-in connection, which then goes through the pool. A migrate deploy there can leave Prisma's advisory lock held on a pooled connection, and the next deploy times out, even over a direct connection.`,
       error: "Timed out trying to acquire a postgres advisory lock (SELECT pg_advisory_lock(72707369)). Timeout: 10000ms.",
-      fix: "Replace --set-cloudsql-instances on the migration job with Direct VPC egress (--network and --subnet) and a migrate-database-url version that points at the instance's private address on port 5432. To clear a lock already left, run select pg_terminate_backend(pid) from pg_locks where locktype = 'advisory' and objid = 72707369 as postgres.",
+      fix: "Replace --set-cloudsql-instances on the migration job with Direct VPC egress (--network and --subnet) and a migrate-database-url version that points at the instance's private address on port 5432. Pause deploys, verify no migration is running and let the idle pooled connection close before retrying on the direct URL.",
       docs: `${GUIDE}#run-migrations-once-per-deploy`,
     });
   }

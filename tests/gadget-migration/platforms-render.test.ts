@@ -68,6 +68,12 @@ describe("Render checks on render-bad", () => {
     assert.equal(findings.length, expected.length, findings.map(where).join("\n"));
   });
 
+  it("retries pooled migrations on the direct URL without terminating other sessions", () => {
+    const fix = findings.find((f) => f.id === "render/migrations-through-pool")!.fix;
+    assert.match(fix, /idle pooled connection.*direct URL/);
+    assert.doesNotMatch(fix, /pg_terminate_backend/);
+  });
+
   it("fixes the RLS bypass without sharing the runtime URL with previews", () => {
     const fix = findings.find((f) => f.id === "render/owner-skips-rls")!.fix;
     assert.match(fix, /DATABASE_URL.*sync: false.*each service/);

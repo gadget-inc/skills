@@ -287,6 +287,11 @@ describe("Managed Connection Pooling checks", () => {
     const files = { "package.json": pkg(), "scripts/gcp-infra.sh": infra(true), "scripts/deploy.sh": deploy() };
     assert.deepEqual(ids(files, "google-cloud/pooling-gen1"), ["google-cloud/pooling-gen1 scripts/deploy.sh:3"]);
     assert.deepEqual(ids(files, "google-cloud/migrate-through-pool"), ["google-cloud/migrate-through-pool scripts/deploy.sh:2"]);
+    withApp(files, (dir) => {
+      const fix = preflight(dir, ["google-cloud"]).findings.find((f) => f.id === "google-cloud/migrate-through-pool")!.fix;
+      assert.match(fix, /idle pooled connection.*direct URL/);
+      assert.doesNotMatch(fix, /pg_terminate_backend/);
+    });
   });
 
   it("says nothing with gen2 services and a direct migration connection", () => {

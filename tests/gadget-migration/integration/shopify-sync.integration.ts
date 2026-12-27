@@ -14,6 +14,7 @@ before(async () => {
   await admin.query(
     "create table shopify_order (id bigint primary key, shop_id bigint not null, shopify_created_at timestamptz, shopify_updated_at timestamptz)"
   );
+  await admin.query(sql("shopify-webhooks.md", "db/migrations/deleted_shopify_order.sql"));
   ({ deleteMissing } = await importBlock(sql("shopify-sync.md", "app/jobs/deleteMissing.server.ts")));
 });
 
