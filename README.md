@@ -1,6 +1,6 @@
-# Gadget Skills for Claude Code
+# Gadget Skills for Coding Agents
 
-Two [Claude Code](https://claude.ai/claude-code) skills: one for building applications on [Gadget](https://gadget.dev), and one for moving a Gadget app to another platform.
+Two skills for coding agents such as Claude Code, Cursor, and Codex: one for building applications on [Gadget](https://gadget.dev), and one for moving a Gadget app to another platform.
 
 ## Installation
 
@@ -9,11 +9,13 @@ npx skills add gadget-inc/skills --skill gadget-best-practices
 npx skills add gadget-inc/skills --skill gadget-migration
 ```
 
+The [`skills` installer](https://github.com/vercel-labs/skills) supports Claude Code, Cursor, Codex, and [many other agents](https://github.com/vercel-labs/skills/blob/main/docs/agents.md).
+
 ## Usage
 
 `gadget-best-practices` automatically activates when working on Gadget projects or when you mention keywords like "Gadget app", "Shopify app", or "multi-tenancy". `gadget-migration` activates when you move an app off Gadget, or fix an app that was moved.
 
-You can also manually load them:
+You can also ask your agent to use a skill by name. In Claude Code, load them with:
 ```bash
 /gadget-best-practices
 /gadget-migration
