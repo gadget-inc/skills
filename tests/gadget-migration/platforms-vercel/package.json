@@ -17,7 +17,7 @@
     "@vercel/schedules": "0.0.3",
     "isbot": "5.2.3",
     "pg": "8.23.1",
-    "prisma": "6.19.3",
+    "prisma": "8.0.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "react-router": "7.18.2",
