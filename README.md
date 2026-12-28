@@ -41,8 +41,6 @@ More detail is a good thing, and using Gadget terminology when you know what you
   - tested patterns for shop tenancy, background jobs, webhook ordering, and the Shopify token handoff
   - references for Vercel, Render, Railway, Fly.io, Google Cloud, AWS, Azure, Supabase, Cloudflare, Hookdeck, Inngest, and Trigger.dev
 
-See [tests/README.md](./tests/README.md) for how the `gadget-migration` code is tested. Its unit tests run on every pull request.
-
 ## Contributing
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md) for guidelines on adding new reference documentation.
