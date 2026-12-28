@@ -9,6 +9,8 @@ _This document uses TypeScript examples (`.ts`/`.tsx`). If your app uses JavaScr
 
 > **💡 For best practices and code patterns**, see the **gadget-best-practices** skill. This document provides the documentation structure; that skill provides opinionated guidance and common patterns.
 
+> **🚚 To move an app from Gadget to another platform**, see the **gadget-migration** skill, and the guides listed under "Moving to Another Platform" below.
+
 ## What is Gadget?
 
 Gadget is a full-stack platform for building backends with integrated frontends. Key capabilities:
@@ -93,6 +95,11 @@ Gadget is a full-stack platform for building backends with integrated frontends.
 
 #### Framework Migrations (/guides/gadget-framework/*.md)
 - v1-migration | v1-3-migration | v1-4-migration | v1-7-migration
+
+#### Moving to Another Platform (/guides/moving-to-another-platform/*.md)
+- (overview at /guides/moving-to-another-platform)
+- Hosts: vercel | render | railway | fly-io | google-cloud | aws | azure | supabase | cloudflare
+- Webhooks and background jobs: hookdeck | inngest | trigger-dev
 
 ### API REFERENCE (/api/:slug/:environmentSlug/*.md)
 
